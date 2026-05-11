@@ -1,0 +1,4 @@
+build/
+venv/
+frames/
+__pycache__
