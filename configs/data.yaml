@@ -1,0 +1,22 @@
+# YOLOv8 dataset config for TAKI region detection.
+#
+# After labeling in Roboflow, export in "YOLOv8" format into data/dataset/ so the
+# layout matches the paths below:
+#
+#   data/dataset/
+#     images/train/  images/val/
+#     labels/train/  labels/val/
+#
+# Roboflow's own export ships a data.yaml too; this file is the project's
+# canonical template. Keep `names` in sync with src/detection.py expectations.
+
+path: data/dataset      # dataset root (relative to repo root)
+train: images/train
+val: images/val
+
+# class id -> name. Order defines the integer label in the .txt files.
+names:
+  0: card           # a single visible card (face-up or held)
+  1: hand_cluster   # a player's group/fan of held cards
+  2: discard_pile   # central pile with the last-played card
+  3: draw_pile      # face-down deck players draw from

@@ -51,9 +51,11 @@ frames**. The loop is: sample diverse frames → label them → train → run de
    ```bash
    python src/train.py --epochs 50
    ```
-4. **Detect** on the video (annotated frames + JSON → `outputs/`):
+4. **Detect** on the video (annotated frames + JSON → `outputs/detections/`):
    ```bash
    python main.py --video IMG_4670.MOV --skip 10
+   # add --preprocess to apply CLAHE lighting normalization first
    ```
 
-> Sections 3–4 are filled in by the `feature/yolo-detection` branch.
+Until `models/yolo.pt` exists, `main.py` exits with a "train one first" hint
+rather than crashing.
