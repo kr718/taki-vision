@@ -1,4 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
 build/
+dist/
+
+# Environments
 venv/
+.venv/
+env/
+
+# --- taki-vision project artifacts ---
+# All run outputs (annotated frames, JSON, training runs, debug images)
+outputs/
 frames/
-__pycache__
+
+# Data: sampled frames and the labeled dataset (kept in Roboflow, not git)
+data/frames_to_label/
+data/dataset/
+
+# Model weights are large — fetched/trained locally, not committed
+models/*.pt
+
+# Stray debug images (e.g. *_debug.png) should never land in the repo root
+*.png
+
+# NOTE: IMG_4670.MOV is intentionally TRACKED so it downloads with the project.

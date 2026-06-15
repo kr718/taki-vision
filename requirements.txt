@@ -1,0 +1,6 @@
+# TAKI Vision — Phase 1 dependencies
+# Install into the project venv:  pip install -r requirements.txt
+ultralytics>=8.3.0     # YOLOv8 training + inference (pulls in torch, torchvision)
+opencv-python>=4.8     # video decoding, frame I/O, image ops
+numpy>=1.24            # array ops
+PyYAML>=6.0            # read configs/data.yaml
