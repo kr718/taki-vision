@@ -13,16 +13,14 @@ import os
 
 import cv2
 
-# Class names by id — kept in sync with configs/data.yaml.
-CLASS_NAMES = ["card", "hand_cluster", "discard_pile", "draw_pile"]
-
-# Per-class box colors (BGR) for visualization.
+# Per-class box colors (BGR) for visualization. Falls back to white for any
+# class not listed. The authoritative id->name map comes from the trained
+# model itself (self.model.names), so this only needs colors.
 _COLORS = {
-    "card": (0, 255, 0),          # green
-    "hand_cluster": (255, 128, 0),  # blue-ish
-    "discard_pile": (0, 0, 255),  # red
-    "draw_pile": (0, 215, 255),   # amber
+    "card": (0, 255, 0),      # green — face-up card
+    "upside": (0, 0, 255),    # red — face-down / upside card
 }
+_DEFAULT_COLOR = (255, 255, 255)
 
 
 class Detector:
@@ -79,7 +77,7 @@ class Detector:
         out = frame.copy()
         for d in dets:
             x1, y1, x2, y2 = d["xyxy"]
-            color = _COLORS.get(d["cls"], (255, 255, 255))
+            color = _COLORS.get(d["cls"], _DEFAULT_COLOR)
             cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
             label = f"{d['cls']} {d['conf']:.2f}"
             cv2.putText(
@@ -107,7 +105,6 @@ class Detector:
         return crops
 
     def _name(self, cls_id: int) -> str:
-        if 0 <= cls_id < len(CLASS_NAMES):
-            return CLASS_NAMES[cls_id]
-        # fall back to the model's own names if our list drifts
+        # The trained model carries its own id->name map (from data.yaml at
+        # train time) — use it as the source of truth so names never drift.
         return self.model.names.get(cls_id, str(cls_id))

@@ -19,17 +19,18 @@ def train(
     data: str = "configs/data.yaml",
     epochs: int = 50,
     imgsz: int = 640,
-    base_model: str = "yolov8n.pt",
+    base_model: str = "yolo26n.pt",
     out_weights: str = "models/yolo.pt",
 ) -> str:
-    """Fine-tune a YOLOv8 model and copy the best weights to `out_weights`.
+    """Fine-tune a YOLO model and copy the best weights to `out_weights`.
 
     Args:
         data:        path to the dataset YAML (class names + train/val paths).
         epochs:      training epochs.
         imgsz:       training image size.
-        base_model:  pretrained checkpoint to start from (nano by default —
-                     fast and plenty for 4 region classes).
+        base_model:  pretrained checkpoint to start from (YOLO26 nano by
+                     default — latest gen, better small-object detection,
+                     plenty for the 2 region classes).
         out_weights: where to copy the resulting best.pt.
 
     Returns:
@@ -42,12 +43,16 @@ def train(
         )
     from ultralytics import YOLO
 
+    # Absolute path so Ultralytics doesn't prepend its own runs_dir and nest
+    # the output under runs/detect/outputs/runs/detect.
+    project = os.path.abspath("outputs/runs")
+
     model = YOLO(base_model)  # downloads the pretrained checkpoint on first use
     results = model.train(
         data=data,
         epochs=epochs,
         imgsz=imgsz,
-        project="outputs/runs",   # keep all training artifacts under outputs/
+        project=project,   # keep all training artifacts under outputs/
         name="detect",
         exist_ok=True,
     )
@@ -66,7 +71,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--data", default="configs/data.yaml", help="dataset YAML")
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--imgsz", type=int, default=640)
-    p.add_argument("--model", default="yolov8n.pt", help="pretrained base checkpoint")
+    p.add_argument("--model", default="yolo26n.pt", help="pretrained base checkpoint")
     p.add_argument("--out", default="models/yolo.pt", help="output weights path")
     return p.parse_args(argv)
 
