@@ -20,8 +20,12 @@ data/frames_to_label/
 data/dataset/
 data/_original_label_tasks/
 
-# Model weights are large — fetched/trained locally, not committed
-models/*.pt
+# Model weights are large — fetched/trained locally, not committed.
+# Covers models/yolo.pt and stray base-model downloads (yolo26n.pt, etc.)
+*.pt
+
+# Ultralytics may create a runs/ dir at the repo root depending on its settings
+runs/
 
 # Stray debug images (e.g. *_debug.png) should never land in the repo root
 *.png
