@@ -15,9 +15,10 @@ env/
 outputs/
 frames/
 
-# Data: sampled frames and the labeled dataset (kept in Roboflow, not git)
+# Data: sampled frames, the built dataset, and the raw annotation tasks
 data/frames_to_label/
 data/dataset/
+data/_original_label_tasks/
 
 # Model weights are large — fetched/trained locally, not committed
 models/*.pt
