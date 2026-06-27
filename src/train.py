@@ -21,17 +21,21 @@ def train(
     imgsz: int = 640,
     base_model: str = "yolo26n.pt",
     out_weights: str = "models/yolo.pt",
+    patience: int = 20,
 ) -> str:
     """Fine-tune a YOLO model and copy the best weights to `out_weights`.
 
     Args:
         data:        path to the dataset YAML (class names + train/val paths).
-        epochs:      training epochs.
+        epochs:      max training epochs (an upper bound; see `patience`).
         imgsz:       training image size.
         base_model:  pretrained checkpoint to start from (YOLO26 nano by
                      default — latest gen, better small-object detection,
                      plenty for the 2 region classes).
         out_weights: where to copy the resulting best.pt.
+        patience:    early-stopping patience — stop if validation fitness hasn't
+                     improved for this many epochs. Avoids overtraining on small
+                     datasets (our 100-epoch run plateaued by ~epoch 60).
 
     Returns:
         path to the copied weights (out_weights).
@@ -55,6 +59,7 @@ def train(
         project=project,   # keep all training artifacts under outputs/
         name="detect",
         exist_ok=True,
+        patience=patience,
     )
 
     best = os.path.join(results.save_dir, "weights", "best.pt")
@@ -73,6 +78,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--imgsz", type=int, default=640)
     p.add_argument("--model", default="yolo26n.pt", help="pretrained base checkpoint")
     p.add_argument("--out", default="models/yolo.pt", help="output weights path")
+    p.add_argument(
+        "--patience",
+        type=int,
+        default=20,
+        help="early-stopping patience in epochs (0 disables early stop)",
+    )
     return p.parse_args(argv)
 
 
@@ -84,6 +95,7 @@ def main(argv: list[str] | None = None) -> None:
         imgsz=args.imgsz,
         base_model=args.model,
         out_weights=args.out,
+        patience=args.patience,
     )
 
 
