@@ -1,18 +1,22 @@
-"""Lighting normalization for TAKI frames.
+"""Lighting normalization for TAKI frames — EXPERIMENT, not used by the pipeline.
 
 The video is shot on a brown wooden table under varied lighting, which washes out
 the white cards inconsistently. CLAHE (Contrast Limited Adaptive Histogram
 Equalization) on the L channel of LAB evens out local brightness without blowing
-out colors — this is the cleanest of the classical-CV experiments (see
-experiments/lab.py).
+out colors — this is the cleanest of the classical-CV experiments (see lab.py).
 
-This is an OPTIONAL toggle. YOLOv8 trains directly on RGB and does its own
-augmentation, so detection often works fine on raw frames. If you DO enable it,
-apply it identically at train time and inference time, otherwise the model sees a
-different distribution than it was trained on.
+WHY IT WAS RETIRED (kept here for the writeup):
+  YOLO already scales pixels to 0-1 internally and applies heavy photometric
+  augmentation during training (HSV hue/saturation/value jitter, brightness and
+  contrast shifts), so it learns lighting invariance from the raw frames on its
+  own. Adding CLAHE only at inference would shift the pixel distribution away
+  from what the model trained on (train/inference mismatch) and *hurt* detection.
+  To use it safely you'd have to apply it to the training images too. Empirically
+  the raw-frame model already reaches mAP50 ~0.99, so CLAHE was unnecessary.
+  We removed the --preprocess flag from main.py and archived this module here.
 
-Usage:
-    from src.preprocess import normalize_lighting
+Usage (standalone, if you want to demo the effect for the report):
+    from experiments.preprocess import normalize_lighting
     out = normalize_lighting(frame)            # BGR in, BGR out, same shape
 """
 from __future__ import annotations

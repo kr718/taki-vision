@@ -1,10 +1,13 @@
 """TAKI Vision — Phase 1 orchestrator.
 
-video -> frame extraction -> (optional preprocess) -> YOLOv8 region detection
+video -> frame extraction -> YOLOv8 region detection
       -> annotated frames + per-frame JSON, all written under outputs/.
 
     python main.py --video IMG_4670.MOV --skip 10
-    python main.py --video IMG_4670.MOV --skip 10 --preprocess
+
+Detection runs on raw RGB frames (YOLO does its own normalization and
+photometric augmentation). See experiments/preprocess.py for the CLAHE
+lighting-normalization experiment we chose not to use.
 
 Requires a trained model at models/yolo.pt (see README, "How to run YOLO").
 """
@@ -17,7 +20,6 @@ import os
 import cv2
 
 from src.detection import Detector
-from src.preprocess import normalize_lighting
 from src.video_to_frames import extract_frames
 
 
@@ -27,7 +29,6 @@ def run(
     max_frames: int | None = None,
     weights: str = "models/yolo.pt",
     out_dir: str = "outputs/detections",
-    preprocess: bool = False,
 ) -> str:
     """Extract frames, detect regions, and write annotated frames + JSON.
 
@@ -48,8 +49,6 @@ def run(
         if frame is None:
             print(f"  WARN: could not read {path}, skipping")
             continue
-        if preprocess:
-            frame = normalize_lighting(frame)
 
         dets = detector.detect(frame)
         name = os.path.splitext(os.path.basename(path))[0]
@@ -76,11 +75,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--max-frames", type=int, default=None, help="cap frames processed")
     p.add_argument("--weights", default="models/yolo.pt", help="trained YOLO weights")
     p.add_argument("--out", default="outputs/detections", help="output directory")
-    p.add_argument(
-        "--preprocess",
-        action="store_true",
-        help="apply CLAHE lighting normalization before detection",
-    )
     return p.parse_args(argv)
 
 
@@ -93,7 +87,6 @@ def main(argv: list[str] | None = None) -> None:
             max_frames=args.max_frames,
             weights=args.weights,
             out_dir=args.out,
-            preprocess=args.preprocess,
         )
     except FileNotFoundError as e:
         # Most likely the model isn't trained yet — show the hint, don't traceback.
