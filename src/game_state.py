@@ -34,11 +34,13 @@ def _center(d):
     return ((x1 + x2) / 2, (y1 + y2) / 2)
 
 
-def cluster_cards(cards: list[dict], link_factor: float = 1.6) -> list[list[dict]]:
+def cluster_cards(cards: list[dict], link_factor: float = 1.3) -> list[list[dict]]:
     """Group card detections into spatial clusters (union-find).
 
     Two cards link when their centers are closer than link_factor x the
-    median card diagonal — near-touching cards form one hand.
+    median card diagonal — near-touching cards form one hand. 1.3 calibrated
+    on IMG_6229 (4 hands): 1.6 chained separate hands together, <1.1
+    over-split rows.
     """
     if not cards:
         return []
