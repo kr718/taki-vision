@@ -32,3 +32,6 @@ runs/
 *.png
 
 # NOTE: IMG_4670.MOV is intentionally TRACKED so it downloads with the project.
+# IMG_6229.MOV (149MB) exceeds GitHub's 100MB limit — the repo ships the
+# H.264 re-encode IMG_6229.mp4 instead; the original stays local-only.
+IMG_6229.MOV
