@@ -80,9 +80,13 @@ class Detector:
             color = _COLORS.get(d["cls"], _DEFAULT_COLOR)
             cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
             # If the classification stage attached a card type, show that
-            # instead of the generic detector class.
+            # instead of the generic detector class; prefix the card color
+            # when the color stage ran (e.g. "red stop 0.99").
             if "type" in d:
-                label = f"{d['type']} {d['type_conf']:.2f}"
+                color_prefix = f"{d['color']} " if d.get("color") not in (None, "multi") else ""
+                if d.get("color") == "multi":
+                    color_prefix = ""  # super_taki/change_color names imply multi
+                label = f"{color_prefix}{d['type']} {d['type_conf']:.2f}"
             else:
                 label = f"{d['cls']} {d['conf']:.2f}"
             cv2.putText(

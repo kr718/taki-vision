@@ -22,6 +22,7 @@ import os
 
 import cv2
 
+from src.card_color import color_detections
 from src.classification import CardClassifier, classify_detections
 from src.detection import Detector
 from src.video_to_frames import extract_frames
@@ -63,6 +64,7 @@ def run(
         dets = detector.detect(frame)
         if classifier is not None:
             dets = classify_detections(frame, dets, classifier)
+            dets = color_detections(frame, dets)
         name = os.path.splitext(os.path.basename(path))[0]
 
         annotated = detector.visualize(frame, dets)

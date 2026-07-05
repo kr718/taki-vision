@@ -21,6 +21,7 @@ import cv2
 # repo root is importable, not just the src/ dir.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from src.card_color import color_detections
 from src.classification import CardClassifier, classify_detections
 from src.detection import Detector
 
@@ -74,6 +75,7 @@ def annotate_video(
                 dets = detector.detect(frame)
                 if classifier is not None:
                     dets = classify_detections(frame, dets, classifier)
+                    dets = color_detections(frame, dets)
                 total_dets += len(dets)
                 writer.write(detector.visualize(frame, dets))
                 written += 1
