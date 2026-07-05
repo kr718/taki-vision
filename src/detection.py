@@ -79,7 +79,12 @@ class Detector:
             x1, y1, x2, y2 = d["xyxy"]
             color = _COLORS.get(d["cls"], _DEFAULT_COLOR)
             cv2.rectangle(out, (x1, y1), (x2, y2), color, 2)
-            label = f"{d['cls']} {d['conf']:.2f}"
+            # If the classification stage attached a card type, show that
+            # instead of the generic detector class.
+            if "type" in d:
+                label = f"{d['type']} {d['type_conf']:.2f}"
+            else:
+                label = f"{d['cls']} {d['conf']:.2f}"
             cv2.putText(
                 out, label, (x1, max(0, y1 - 6)),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA,

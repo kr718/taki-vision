@@ -21,6 +21,7 @@ import cv2
 # repo root is importable, not just the src/ dir.
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from src.classification import CardClassifier, classify_detections
 from src.detection import Detector
 
 
@@ -28,6 +29,7 @@ def annotate_video(
     video: str,
     out_path: str | None = None,
     weights: str = "models/yolo.pt",
+    classifier_weights: str = "models/classifier.pt",
     conf: float = 0.25,
     skip: int = 1,
     max_frames: int | None = None,
@@ -36,6 +38,11 @@ def annotate_video(
     if not os.path.isfile(video):
         raise FileNotFoundError(video)
     detector = Detector(model_path=weights, conf=conf)  # clear hint if untrained
+    try:
+        classifier = CardClassifier(model_path=classifier_weights)
+    except FileNotFoundError as e:
+        print(f"WARN: {e}\nContinuing detection-only (no card types).")
+        classifier = None
 
     cap = cv2.VideoCapture(video)
     if not cap.isOpened():
@@ -65,6 +72,8 @@ def annotate_video(
                 break
             if frame_pos % skip == 0:
                 dets = detector.detect(frame)
+                if classifier is not None:
+                    dets = classify_detections(frame, dets, classifier)
                 total_dets += len(dets)
                 writer.write(detector.visualize(frame, dets))
                 written += 1
@@ -87,6 +96,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--video", default="IMG_4670.MOV", help="source video")
     p.add_argument("--out", default=None, help="output .mp4 (default outputs/<stem>_annotated.mp4)")
     p.add_argument("--weights", default="models/yolo.pt", help="trained YOLO weights")
+    p.add_argument(
+        "--classifier",
+        default="models/classifier.pt",
+        help="trained card-type classifier weights",
+    )
     p.add_argument("--conf", type=float, default=0.25, help="confidence threshold")
     p.add_argument("--skip", type=int, default=1, help="annotate every Nth frame")
     p.add_argument("--max-frames", type=int, default=None, help="cap frames written")
@@ -100,6 +114,7 @@ def main(argv: list[str] | None = None) -> None:
             video=args.video,
             out_path=args.out,
             weights=args.weights,
+            classifier_weights=args.classifier,
             conf=args.conf,
             skip=args.skip,
             max_frames=args.max_frames,
