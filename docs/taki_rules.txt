@@ -1,0 +1,127 @@
+TAKI — COMPLETE GAME RULES
+===========================
+Purpose of this file: canonical rule reference for the taki-vision project.
+It is written to be pasted into an LLM prompt together with a machine-readable
+game state (see "STATE FIELDS" at the bottom) so the LLM can validate moves or
+recommend the next play.
+
+1. SETUP
+--------
+- 2 to 6 players.
+- Each player is dealt 8 cards, held in their hand (visible as one spatial
+  cluster of cards per player on/near their side of the table).
+- The remaining deck is placed face-down: the DRAW PILE ("upside" pile).
+- One card is turned face-up next to it to start the DISCARD PILE.
+- Play proceeds in a direction (clockwise or counter-clockwise) that action
+  cards can change.
+
+2. CARD TYPES
+-------------
+Numeric cards: 1, 3, 4, 5, 6, 7, 8, 9
+  - Each numeric card has one of four colors: red, green, blue, yellow.
+Colored action cards (also come in the four colors):
+  - stop
+  - plus            (assumed standard TAKI rule; see note at bottom)
+  - plus_2
+  - change_direction
+  - open_taki
+Wild (multi-color) action cards — no color of their own:
+  - change_color
+  - super_taki
+
+3. LEGAL PLAYS
+--------------
+On your turn you must either play ONE legal card (subject to the special flows
+below) or draw from the draw pile.
+
+A card is LEGAL to play on the discard pile if ANY of:
+  a) Same COLOR as the active color (the color of the last played card, or the
+     color declared by the most recent change_color / super_taki).
+  b) Same NUMBER as the last played card (numeric cards only) — any color.
+  c) Same ACTION TYPE as the last played card (e.g. stop on stop) — any color.
+  d) The card is change_color or super_taki — these are wild and can be played
+     on top of ANY card.
+
+If you have no legal play, you MUST draw one card from the draw pile and your
+turn ends.
+
+4. ACTION CARD EFFECTS
+----------------------
+stop:
+  - The next player in the current direction is skipped (loses their turn).
+
+change_direction:
+  - The direction of play reverses (CW <-> CCW).
+
+change_color (wild):
+  - Playable on anything. The player declares the new active color
+    (red / green / blue / yellow). The discard's active color becomes that
+    color until changed again.
+
+plus:
+  - The player must immediately play one more card (any legal card). If they
+    cannot, they draw one card instead.
+  (NOTE: "plus" effect was not specified by the project owner and is assumed
+   from standard TAKI rules — verify before relying on it.)
+
+plus_2:
+  - The next player must draw 2 cards — UNLESS they also hold a plus_2 (any
+    color), which they may play to pass the obligation on, ACCUMULATING +2
+    each time: 2 -> 4 -> 6 -> 8 -> ...
+  - The first player in the chain who cannot (or chooses not to) play a plus_2
+    must draw the accumulated total, and their turn ends.
+  - The accumulated counter resets to 0 after the draw.
+
+open_taki:
+  - Colored card. After playing it, the SAME player may immediately discard
+    any number of additional cards of that SAME COLOR, one after another.
+  - The last card discarded in the sequence takes effect as the last played
+    card (including its action, e.g. ending on a stop skips the next player).
+  - The player must announce "closed taki" when finished. If they do NOT
+    announce it, the NEXT player may continue discarding cards of that same
+    color into the open sequence.
+
+super_taki (wild):
+  - Playable on anything. Acts as an open_taki for a color of the player's
+    choice: the player declares a color, then may discard any number of cards
+    of that color as in open_taki (same closing rules apply).
+
+5. WINNING AND THE "ONE LAST CARD" RULE
+---------------------------------------
+- Goal: be the first player to have zero cards in hand.
+- When a player is down to exactly ONE card, they must yell "one last card!"
+- If they fail to yell it and ANY other player yells it first (calling them
+  out), the offending player must draw 4 penalty cards.
+
+6. DRAW PILE EXHAUSTION
+-----------------------
+- If the draw pile is empty when someone must draw, take all discard-pile
+  cards EXCEPT the top card, shuffle them, and place them face-down as the
+  new draw pile. The top discard card stays as the active last-played card.
+
+7. STATE FIELDS (what the vision system + game logic track)
+-----------------------------------------------------------
+players:            int — number of players, inferred as the number of
+                    spatial clusters of cards (one cluster = one hand).
+hands:              per player: {position (x, y), cards_in_hand: int}
+direction:          "CW" or "CCW"
+current_player:     index of the player whose turn it is
+last_card:          {type, color} of the top of the discard pile
+active_color:       current color that must be matched (may differ from
+                    last_card's printed color after change_color/super_taki)
+pending_draw:       accumulated plus_2 obligation (0 when no chain active)
+draw_pile_present:  bool — whether the face-down pile is still detected
+open_taki_active:   bool — an open_taki/super_taki sequence is in progress
+one_card_players:   list of players holding exactly one card (must have
+                    yelled "one last card")
+
+8. RECOMMENDATION TASK (for the LLM)
+------------------------------------
+Given the STATE FIELDS above and the current player's hand, recommend the
+best legal play. Strategy guidelines:
+  - Prefer plays that keep hand-color diversity (don't strand cards).
+  - Chain open_taki/super_taki to dump multiple cards in one turn.
+  - Hold stop/change_direction to deny a player who is close to winning.
+  - Answer a plus_2 chain with your own plus_2 when possible.
+  - Prefer matching by color over number when it preserves future options.
+  - Announce "one last card" whenever a play leaves exactly one card.
