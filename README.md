@@ -45,17 +45,30 @@ frames**. The loop is: sample diverse frames → label them → train → run de
    python src/video_to_frames.py --video IMG_4670.MOV --sample 80 --out data/frames_to_label
    ```
 2. **Label** `data/frames_to_label/` in a free [Roboflow](https://roboflow.com) project.
-   Draw boxes for the 4 classes: `card`, `hand_cluster`, `discard_pile`, `draw_pile`.
-   Export in **YOLOv8** format into `data/dataset/`.
-3. **Train** (produces `models/yolo.pt`):
+   Draw boxes for the 2 classes: `card` (face-up), `upside` (face-down).
+   Export in **YOLO** format, then build the split with
+   `python scripts/build_dataset.py`.
+3. **Train the detector** (produces `models/yolo.pt`):
    ```bash
-   python src/train.py --epochs 50
+   python src/train.py --epochs 150 --patience 25
    ```
-4. **Detect** on the video (annotated frames + JSON → `outputs/detections/`):
+4. **Train the card-type classifier** — no hand labeling needed. Photograph
+   cards in batches of one type (folder per type), then let the detector
+   auto-crop and auto-label them (see `docs/auto_labeling_classifier.md`):
    ```bash
-   python main.py --video IMG_4670.MOV --skip 10
-   # add --preprocess to apply CLAHE lighting normalization first
+   python scripts/build_classifier_dataset.py --src <photo-dump>   # -> data/classifier/
+   python src/train_classifier.py                                  # -> models/classifier.pt
    ```
+5. **Run the pipeline** on a video (detect → crop → classify):
+   ```bash
+   python main.py --video IMG_4670.MOV --skip 10          # frames + JSON -> outputs/detections/
+   python src/annotate_video.py --video IMG_4670.MOV      # watchable annotated .mp4 -> outputs/
+   ```
+   Each detected card is cropped and classified into its type
+   (`1`, `3`–`9`, `plus`, `plus_2`, `stop`, `change_color`, `change_direction`,
+   `open_taki`, `super_taki`); boxes in the output show the type and its
+   confidence. Without `models/classifier.pt` the pipeline degrades gracefully
+   to detection-only.
 
 Until `models/yolo.pt` exists, `main.py` exits with a "train one first" hint
 rather than crashing.
