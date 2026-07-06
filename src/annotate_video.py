@@ -6,6 +6,14 @@ trained model, and writes an .mp4 you can play in any video player.
     python src/annotate_video.py --video IMG_4670.MOV
     python src/annotate_video.py --video IMG_4670.MOV --skip 2 --conf 0.3
 
+With --recommendations <dir>, each processed frame also gets a readable
+overlay panel showing that frame's play recommendation (the frame_XXXXX.txt
+reports written by src/recommend.py). Run both at the SAME --skip so frame
+indices line up.
+
+    python src/annotate_video.py --video IMG_6229.MOV --skip 5 \
+        --recommendations outputs/recommendations
+
 Output: outputs/<video-stem>_annotated.mp4
 Requires a trained model at models/yolo.pt (see README).
 """
@@ -26,6 +34,54 @@ from src.classification import CardClassifier, classify_detections
 from src.detection import Detector
 
 
+def _wrap(line: str, width: int = 52) -> list[str]:
+    """Word-wrap a report line so it never overflows the panel."""
+    if len(line) <= width:
+        return [line]
+    out, cur = [], ""
+    for word in line.split(" "):
+        if cur and len(cur) + 1 + len(word) > width:
+            out.append(cur)
+            cur = "    " + word  # indent continuations
+        else:
+            cur = f"{cur} {word}" if cur else word
+    if cur:
+        out.append(cur)
+    return out
+
+
+def draw_recommendation_panel(frame, report_text: str):
+    """Blend a dark panel with the frame's recommendation onto the image.
+
+    The RECOMMENDATION line is highlighted; long lines wrap. Panel sits at
+    the top-left, sized to the text.
+    """
+    lines: list[str] = []
+    for raw in report_text.rstrip().splitlines():
+        lines.extend(_wrap(raw))
+
+    scale, thick, lh, pad = 0.62, 2, 30, 14
+    panel_w = min(frame.shape[1], 20 + int(max(len(l) for l in lines) * 12.5) + pad * 2)
+    panel_h = len(lines) * lh + pad * 2
+
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (0, 0), (panel_w, panel_h), (0, 0, 0), -1)
+    frame = cv2.addWeighted(overlay, 0.62, frame, 0.38, 0)
+
+    y = pad + lh - 8
+    for line in lines:
+        if line.startswith("RECOMMENDATION"):
+            color = (80, 255, 80)      # green highlight
+        elif line.startswith('  -> this leaves ONE card'):
+            color = (0, 215, 255)      # amber
+        else:
+            color = (255, 255, 255)
+        cv2.putText(frame, line, (pad, y), cv2.FONT_HERSHEY_SIMPLEX,
+                    scale, color, thick, cv2.LINE_AA)
+        y += lh
+    return frame
+
+
 def annotate_video(
     video: str,
     out_path: str | None = None,
@@ -34,6 +90,7 @@ def annotate_video(
     conf: float = 0.25,
     skip: int = 1,
     max_frames: int | None = None,
+    recommendations: str | None = None,
 ) -> str:
     """Write an annotated copy of `video`. Returns the output path."""
     if not os.path.isfile(video):
@@ -77,7 +134,13 @@ def annotate_video(
                     dets = classify_detections(frame, dets, classifier)
                     dets = color_detections(frame, dets)
                 total_dets += len(dets)
-                writer.write(detector.visualize(frame, dets))
+                annotated = detector.visualize(frame, dets)
+                if recommendations is not None:
+                    rec_path = os.path.join(recommendations, f"frame_{written:05d}.txt")
+                    if os.path.isfile(rec_path):
+                        with open(rec_path) as f:
+                            annotated = draw_recommendation_panel(annotated, f.read())
+                writer.write(annotated)
                 written += 1
                 if written % 60 == 0:
                     print(f"  ...{written} frames annotated")
@@ -105,6 +168,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--conf", type=float, default=0.25, help="confidence threshold")
     p.add_argument("--skip", type=int, default=1, help="annotate every Nth frame")
+    p.add_argument(
+        "--recommendations",
+        default=None,
+        help="dir of frame_XXXXX.txt reports from src/recommend.py "
+             "(use the same --skip both places so frames line up)",
+    )
     p.add_argument("--max-frames", type=int, default=None, help="cap frames written")
     return p.parse_args(argv)
 
@@ -120,6 +189,7 @@ def main(argv: list[str] | None = None) -> None:
             conf=args.conf,
             skip=args.skip,
             max_frames=args.max_frames,
+            recommendations=args.recommendations,
         )
     except FileNotFoundError as e:
         print(f"\n{e}")
