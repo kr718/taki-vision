@@ -1,0 +1,63 @@
+flow of the algo of recognizing a taki game i give you the rules in a separate file:/home/kmizrahy/Documents/yolo/taki-vision/docs/taki_rules.txt
+
+i have a yolo detection for cards that crops and gives the smaller crop of a single card to a yolo clasiffier.
+
+
+
+so we need to set a logic flow diagam to explain an agent what are the states of analyzing a game.
+
+(setup phase)
+
+first each player is getting 8 cards and there is an upside draw pile and one open card which is the discard pile.
+
+a players hand is horizontal or vertical the cards arnt in a fan shape or messedup 
+
+
+
+the first step is to see how many players decks there are, the first frame should count close together cards  and 8 close cards count as a hand of 1 player (they will be closer to each other and vertical or horizontal structured.
+
+in the start the algo will check how many players there are and which cards they hold and then it will continue to detect what is the opend card in the middle. it will use the yolo detectors and classifiers as the hint of every thing.
+
+ (init_phase)
+
+the most top player in the setup frame is first. the program looks at the first card and determines if it has a color or not, if not then a new card should be drawn and start the capturing of the game
+
+ (. after a card with a color was changed) 
+
+(setup game variables phase)
+
+1.detect number of players
+
+2.detect which cards they hold
+
+3. where is the discard pile
+
+4. what it holds
+
+5.where is the draw pile
+
+6.pointer to the first player (always the top)
+
+7.make a  list of players that next should play by cw and if the direction has changed you need to know to point to the correct player
+
+(player state machine #1
+
+algo will analyze the color of the discard pile and check if there is a match in the players hand 
+
+(the first player in this cases)
+
+the program at all time will hold a counter of how many players there are, what cards do they hold and how much cards do they hold and if they dont have a legal play and they draw a card it will add 1 to the counter and detect the card, if it failed it will try on the next frame and the game state will preserve.
+
+ or other legal action (some action card like change color or super taki). if no legal card then prompt to draw a card from the upside and wait untill the number of cards in a players hand is plus 1.  the moment the single card in the middle has changed (by a card from the player) or a players hand got a card (card counter+1) then its the next players turn and you could use the cw or ccw to determine which player needs to play (it deends on the first state of the game where it counted which cards does the player have and which cards ar part of the same hand of a player)
+
+and the counters of the game state should update accordingly
+
+
+
+next player will have the same routine all over again, check if a match in digit or color or special card available and wait for the player to put the card or draw a card while recomending which playes are legal or optional in every turn. 
+
+it should feel like the algo knows what is the state of the game at all time and please produce a txt file next to the output frames with annotations to get a log of the state of the game.
+
+
+
+if a stop card or a skip card or a plus 2 card was played the algo needs to know on which player to skip or that he should draw cards as well as change directiopns and prompt the next player to play and not the usual player
