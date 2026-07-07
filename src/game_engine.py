@@ -144,9 +144,14 @@ class GameEngine:
 
     def __init__(self, frames: list[dict], open_taki_closed: bool = True,
                  expected_players: int | None = None):
+        # open_taki_closed is retained for call compatibility; the engine now
+        # always follows the standard flow: the taki player keeps discarding
+        # the color until it runs out, then the turn passes
         self.frames = frames
-        self.open_taki_closed = open_taki_closed
         self.warnings: list[str] = []
+        self._super_taki_pending = False
+        self._draw_missing_streak = 0
+        self._draw_lost_warned = False
 
         diags = [math.dist((d["xyxy"][0], d["xyxy"][1]), (d["xyxy"][2], d["xyxy"][3]))
                  for fr in frames[:80] for d in fr["detections"] if d["cls"] == "card"]
@@ -475,13 +480,33 @@ class GameEngine:
 
     # -------------------------------------------------------- PLAY events
 
+    def _has_color(self, player: str, color: str | None) -> bool:
+        return color is not None and any(
+            c.startswith(f"{color}_") for c in self.hand_state[player])
+
     def _apply_play(self, card: dict) -> list[str]:
         """The discard top changed: validate against the current player's
         tracked hand, remove the played card, apply the action effect."""
         color, ctype = card.get("color"), card["type"]
+        fired: list[str] = []
+
+        # a super_taki's declared color is revealed by the first follow-up card
+        if self._super_taki_pending and ctype not in WILDS \
+                and color not in (None, "multi", "unknown"):
+            self.open_taki_color = color
+            self._super_taki_pending = False
+            fired.append(f"(super taki color declared: {color})")
+
+        # an unfinished taki sequence but a DIFFERENT color landed: the
+        # sequence was closed and the turn had already passed - this card
+        # belongs to the next player
+        if self.open_taki_color and color != self.open_taki_color:
+            fired.append(f"taki ({self.open_taki_color}) closed - turn passed")
+            self.open_taki_color = None
+            self._advance()
+
         played_by = self.current
         name = top_name(card)
-        fired: list[str] = []
 
         # constraint 3+4: the pile may only change to a card the player holds.
         # Exact match first; the hand-view and pile-view classifications can
@@ -512,6 +537,11 @@ class GameEngine:
                 self._advance(skip=True)
                 self.open_taki_color = None
                 note = "taki sequence ended on stop - next player skipped"
+            elif not self._has_color(played_by, self.open_taki_color):
+                note = (f"continues open taki ({self.open_taki_color}); no "
+                        f"{self.open_taki_color} cards left - turn passes")
+                self.open_taki_color = None
+                self._advance()
             else:
                 note = f"continues open taki ({self.open_taki_color})"
         elif ctype == "change_direction":
@@ -527,9 +557,20 @@ class GameEngine:
             self.pending_draw += 2
             self._advance()
             note = f"pending draw -> {self.pending_draw}"
-        elif ctype in ("open_taki", "super_taki") and not self.open_taki_closed:
-            self.open_taki_color = color if color not in (None, "multi") else self.active_color
-            note = f"open taki started ({self.open_taki_color or 'color pending'})"
+        elif ctype == "open_taki":
+            # same player now discards every card of this color, one after
+            # another; the turn passes when their cards of the color run out
+            if self._has_color(played_by, color):
+                self.open_taki_color = color
+                note = f"open taki ({color}): same player continues discarding {color}"
+            else:
+                note = f"open taki ({color}) but no {color} cards to chain - turn passes"
+                self._advance()
+        elif ctype == "super_taki":
+            # acts as an open taki for a declared color; we learn the color
+            # from the player's next discard
+            self._super_taki_pending = True
+            note = "super taki: same player continues - declared color pending"
         else:
             if self.pending_draw:
                 note = f"plus_2 chain resolved ({self.pending_draw} drawn)"
@@ -575,12 +616,27 @@ class GameEngine:
         dets = frame["detections"]
         self.draw_pile_present = any(d["cls"] == "upside" for d in dets)
 
+        # pile-lost watchdog: the anchors stay valid (a card appearing on the
+        # discard spot is still treated as a play), but the loss is warned -
+        # an exhausted draw pile means the discard must be reshuffled (rules)
+        if self.draw_pile_present:
+            self._draw_missing_streak = 0
+            self._draw_lost_warned = False
+        else:
+            self._draw_missing_streak += 1
+
         observed, top = self._assign(dets)
         for p, cards in observed.items():
             self._obs_hist[p].append(cards)
             self._count_hist[p].append(len(cards))
 
         fired: list[str] = []
+        if (self.phase is Phase.PLAY and self._draw_missing_streak == 5
+                and not self._draw_lost_warned):
+            self._draw_lost_warned = True
+            fired.append("WARNING: draw pile no longer detected - exhausted or "
+                         "occluded; anchors stay in effect (an exhausted pile "
+                         "means the discard is reshuffled, top card kept)")
 
         # ---- SETUP: before the all-8 registration frame the game hasn't
         #      started; hands aren't trusted yet
@@ -722,8 +778,6 @@ def main(argv=None) -> None:
     p.add_argument("--detections", default="outputs/detections_6229/detections.json",
                    help="per-frame detections JSON from main.py")
     p.add_argument("--out-dir", default="outputs/game_log")
-    p.add_argument("--open-taki", action="store_true",
-                   help="taki sequences are NOT closed ('closed taki' not announced)")
     p.add_argument("--players", type=int, default=None,
                    help="optional player-count hint for registration")
     args = p.parse_args(argv)
@@ -731,8 +785,7 @@ def main(argv=None) -> None:
     with open(args.detections) as f:
         frames = json.load(f)
 
-    engine = GameEngine(frames, open_taki_closed=not args.open_taki,
-                        expected_players=args.players)
+    engine = GameEngine(frames, expected_players=args.players)
 
     print(f"SETUP: {engine.players} players registered at frame {engine.reg_frame} "
           f"(auto-detected via the all-{STARTING_HAND} rule)")
