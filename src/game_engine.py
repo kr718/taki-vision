@@ -1,29 +1,30 @@
-"""TAKI game engine — the phased state machine that follows a whole game.
+"""TAKI game engine — event-sourced state machine that follows a whole game.
 
 Flow (diagram: docs/game_flow.md, rules: docs/taki_rules.txt):
 
-  SETUP  anchor the table layout ONCE: player seats (a hand is a horizontal
-         or vertical row of close cards), a per-seat hand AREA (may expand if
-         the player draws past 8 cards), the DRAW pile position, and the
-         DISCARD pile position next to it. All anchors are fixed for the
-         rest of the game.
-  INIT   wait until the discard top is a COLORED card. An illegal/colorless
-         start card (a wild) means a new card must be drawn — the engine
-         waits and says so.
-  PLAY   steady-state loop with per-CARD region assignment (no per-frame
-         clustering): a card inside the discard region is the pile, a card
-         inside a seat's area belongs to that hand, anything else (mid-play,
-         an arm, glare) is ignored. Counters (players, per-player cards and
-         counts, direction, pending plus_2, current player) are kept at all
-         times; turn-end events fire on discard change (a play) or a hand
-         count rising (a draw); action effects route the turn pointer.
+  SETUP  REGISTRATION: every player starts with exactly 8 cards, so the
+         engine scans frames until it finds a stable window where every
+         hand cluster reads exactly 8 — that window fixes the player count
+         (no --players needed), each hand's 8 starting cards, and each
+         hand's AREA. Areas are one-dimensional BANDS: a horizontal hand
+         owns a y-band and may only extend along x (and vice versa), and a
+         card can belong to at most ONE band — a neighbouring hand can sit
+         close by without stealing cards.
+  INIT   wait until the discard top is a COLORED card (a wild start card
+         is illegal — the engine says so and waits for the replacement).
+  PLAY   the game state is EVENT-SOURCED: the authoritative hands change
+         only through game events, one player per transition —
+           PLAY : the discard top changed -> the played card is REMOVED
+                  from the current player's tracked hand. If the current
+                  player does not hold that card, a WARNING is logged
+                  (misdetection or a missed turn) — hands never mutate
+                  silently.
+           DRAW : the current player's observed count rose -> the newly
+                  seen card is ADDED to their hand.
+         Vision is evidence for triggering events, never truth: a frame
+         where an arm hides a row cannot change anyone's cards.
 
-Why anchored regions: per-frame clustering broke on real games — during
-dealing all cards chain into one blob (which the old "discard = cluster
-nearest the draw pile" rule swallowed whole), and mid-game the discard
-jumped between the middle card and hand cards. Fixed anchors kill both.
-
-    python src/game_engine.py --detections outputs/detections_6248/detections.json --players 4
+    python src/game_engine.py --detections outputs/detections_6248/detections.json
 
 Outputs one frame_XXXXX.txt per frame to --out-dir (default outputs/game_log),
 in the same format annotate_video.py --recommendations overlays on the video.
@@ -35,22 +36,22 @@ import json
 import math
 import os
 import sys
-from collections import deque
+from collections import Counter, deque
 from enum import Enum
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.game_state import _center, split_hands_and_discard
+from src.game_state import _center, cluster_cards, split_hands_and_discard
 from src.recommend import WILDS, legal_plays, rank_plays
 from src.state_parser import anchor_seats, card_name
 
-EXPECTED_HAND_AT_START = 8   # rules section 1 (soft check - warns, not fatal)
-SETUP_WINDOW = 10            # frames aggregated for the setup report
-SMOOTH_WINDOW = 5            # frames of median smoothing on hand counts
+STARTING_HAND = 8            # rules section 1: every player starts with 8
+REG_WINDOW = 3               # consecutive-ish frames the all-8 read must hold
+SMOOTH_WINDOW = 5            # frames of median smoothing on observed counts
 TOP_PERSISTENCE = 2          # frames a new discard top must persist
 REVERT_PERSISTENCE = 8       # frames for a reversion (A->B->A pile flicker)
-SEAT_RADIUS_GROWTH = 1.30    # hand areas may expand as a player draws cards
-SEAT_RADIUS_FLOOR = 180.0    # px - minimum hand-area radius
+BAND_CROSS_TOL = 0.7         # band half-width, in card-diagonal units
+BAND_ALONG_GROWTH = 2.5      # how far a band may extend along its axis (diagonals)
 
 
 class Phase(Enum):
@@ -64,40 +65,88 @@ def _median(vals):
     return s[len(s) // 2]
 
 
+def top_name(top: dict) -> str:
+    """{'type','color'} -> the card_name format used for hands."""
+    if top["type"] in WILDS:
+        return top["type"]
+    return f"{top.get('color', 'unknown')}_{top['type']}"
+
+
+class Band:
+    """A one-dimensional hand area: fixed across its axis, extendable along it."""
+
+    def __init__(self, cluster: list[dict], diag: float):
+        xs = [x for d in cluster for x in (d["xyxy"][0], d["xyxy"][2])]
+        ys = [y for d in cluster for y in (d["xyxy"][1], d["xyxy"][3])]
+        w, h = max(xs) - min(xs), max(ys) - min(ys)
+        self.axis = "h" if w >= h else "v"          # horizontal row or vertical column
+        cross = BAND_CROSS_TOL * diag
+        along = BAND_ALONG_GROWTH * diag
+        if self.axis == "h":
+            self.cross_lo, self.cross_hi = min(ys) - cross, max(ys) + cross
+            self.along_lo, self.along_hi = min(xs) - along, max(xs) + along
+        else:
+            self.cross_lo, self.cross_hi = min(xs) - cross, max(xs) + cross
+            self.along_lo, self.along_hi = min(ys) - along, max(ys) + along
+        self.center = (sum(xs) / len(xs), sum(ys) / len(ys))
+
+    def contains(self, c: tuple[float, float]) -> bool:
+        cross, along = (c[1], c[0]) if self.axis == "h" else (c[0], c[1])
+        return (self.cross_lo <= cross <= self.cross_hi
+                and self.along_lo <= along <= self.along_hi)
+
+    def cross_dist(self, c: tuple[float, float]) -> float:
+        cross = c[1] if self.axis == "h" else c[0]
+        mid = (self.cross_lo + self.cross_hi) / 2
+        return abs(cross - mid)
+
+
 class GameEngine:
     """Holds the full game state and advances it one frame at a time."""
 
-    # ------------------------------------------------------------- SETUP
+    # ---------------------------------------------------- SETUP: registration
 
     def __init__(self, frames: list[dict], open_taki_closed: bool = True,
                  expected_players: int | None = None):
-        self.phase = Phase.SETUP
         self.frames = frames
         self.open_taki_closed = open_taki_closed
+        self.warnings: list[str] = []
 
-        # --- seats: anchored once from well-segmented frames (3..10 cards;
-        #     bigger clusters are merged groups, singletons are mid-play)
-        self.seats = anchor_seats(frames, expected=expected_players,
-                                  min_hand=3, max_hand=10)
-        if not self.seats:
+        diags = [math.dist((d["xyxy"][0], d["xyxy"][1]), (d["xyxy"][2], d["xyxy"][3]))
+                 for fr in frames[:80] for d in fr["detections"] if d["cls"] == "card"]
+        self._diag = _median(diags) if diags else 180.0
+
+        # --- 1. seats anchored globally (well-segmented frames can be
+        #     anywhere in the video; early dealing frames rarely segment)
+        seats = anchor_seats(frames, expected=expected_players,
+                             min_hand=3, max_hand=10)
+        if not seats:
             raise SystemExit("SETUP failed: no player hands found in the video")
-        self.players = len(self.seats)
+        self.players = len(seats)
+        if expected_players is None:
+            self.warnings.append(
+                f"player count auto-estimated as {self.players} from cluster "
+                f"statistics - pass --players to pin it (auto-N is unreliable "
+                f"on real games; deferred by design)")
 
-        # --- per-seat hand AREA: learned from the anchor frames, generous
-        #     growth factor so the area can expand when the player draws
-        self._seat_radius = self._learn_seat_radii(frames)
+        # --- 2. one-dimensional band per seat, from that seat's cards in the
+        #     well-segmented frames (cross-axis tight, along-axis extendable)
+        self.bands = self._build_bands(frames, seats)
+        self.turn_order = list(self.bands)
 
-        # --- pile anchors: draw pile from the upside detections; discard =
-        #     where non-hand cards live right next to it. Fixed from here on.
-        self.draw_anchor, self.discard_anchor, self._pile_radius = \
-            self._anchor_piles(frames)
+        # --- 3. pile anchors (bands exclude hand cards from the search)
+        self.draw_anchor, self.discard_anchor, self._pile_radius = self._anchor_piles(frames)
 
-        # first player = the TOP-MOST hand; ring is clockwise by table angle
-        top_seat = min(self.seats, key=lambda s: s["anchor"][1])
-        ring = [s["player"] for s in self.seats]
-        i = ring.index(top_seat["player"])
-        self.turn_order = ring[i:] + ring[:i]
+        # --- 4. REGISTRATION: scan from the start for the window where every
+        #     band reads exactly STARTING_HAND cards (per-card assignment,
+        #     which works even where raw clustering chains during dealing)
+        self.reg_frame, start_hands = self._register(frames)
 
+        # authoritative, event-sourced hands
+        self.hand_state: dict[str, list[str]] = start_hands
+        self.setup_counts = {p: len(cs) for p, cs in start_hands.items()}
+
+        self.phase = Phase.SETUP
         self.current = self.turn_order[0]
         self.direction = "CW"
         self.pending_draw = 0
@@ -105,64 +154,89 @@ class GameEngine:
         self.last_card: dict | None = None
         self.open_taki_color: str | None = None
         self.draw_pile_present = False
-        self.hands: dict[str, list[str]] = {p: [] for p in self.turn_order}
+        self._frame_idx = -1
 
         self._count_hist = {p: deque(maxlen=SMOOTH_WINDOW) for p in self.turn_order}
-        # hand BELIEF: per-frame raw observations are noisy (an arm over a
-        # row blanks it for a frame while detection is fine before/after);
-        # the believed hand is the modal observation over a short window,
-        # so the state never "loses" cards on single-frame dropouts
-        self._hand_obs: dict[str, deque] = {p: deque(maxlen=SMOOTH_WINDOW)
-                                            for p in self.turn_order}
-        self._turn_start_counts: dict[str, int] = {}
+        self._obs_hist = {p: deque(maxlen=SMOOTH_WINDOW) for p in self.turn_order}
         self._candidate: dict | None = None
         self._candidate_streak = 0
         self._prev_card: dict | None = None
         self.events: list[str] = []
 
-        # setup report aggregated over several frames (frame 0 alone lies:
-        # dealing may still be in progress)
-        self.setup_counts = self._setup_report()
-
-    def _learn_seat_radii(self, frames) -> dict[str, float]:
-        """Per-seat hand-area radius from the well-segmented anchor frames."""
-        dists: dict[str, list[float]] = {s["player"]: [] for s in self.seats}
+    def _build_bands(self, frames, seats) -> dict[str, Band]:
+        """One Band per seat from that seat's cards in well-segmented frames."""
+        pooled: dict[str, list[dict]] = {s["player"]: [] for s in seats}
         for fr in frames:
             hands, _, _ = split_hands_and_discard(fr["detections"])
             hands = [h for h in hands if 3 <= len(h) <= 10]
-            if len(hands) != self.players:
+            if len(hands) != len(seats):
                 continue
             for cl in hands:
                 cx = sum(x for x, _ in map(_center, cl)) / len(cl)
                 cy = sum(y for _, y in map(_center, cl)) / len(cl)
-                seat = min(self.seats, key=lambda s: math.dist(s["anchor"], (cx, cy)))
-                dists[seat["player"]].extend(
-                    math.dist(seat["anchor"], _center(d)) for d in cl)
-        radii = {}
-        for p, ds in dists.items():
-            if ds:
-                ds.sort()
-                p95 = ds[min(len(ds) - 1, int(len(ds) * 0.95))]
-                radii[p] = max(p95 * SEAT_RADIUS_GROWTH, SEAT_RADIUS_FLOOR)
+                seat = min(seats, key=lambda s: math.dist(s["anchor"], (cx, cy)))
+                pooled[seat["player"]].extend(cl)
+
+        # ring order: seats arrive angle-ordered; rotate so top-most is first
+        ring = [s["player"] for s in seats]
+        top = min(seats, key=lambda s: s["anchor"][1])["player"]
+        ring = ring[ring.index(top):] + ring[:ring.index(top)]
+
+        bands: dict[str, Band] = {}
+        for seat_num, orig in enumerate(ring, start=1):
+            cards = pooled[orig]
+            if not cards:  # degenerate: fall back to a box around the anchor
+                a = next(s["anchor"] for s in seats if s["player"] == orig)
+                cards = [{"xyxy": [a[0] - self._diag, a[1] - self._diag,
+                                   a[0] + self._diag, a[1] + self._diag]}]
+            bands[f"player_{seat_num}"] = Band(cards, self._diag)
+        return bands
+
+    def _register(self, frames):
+        """Find the window where every band reads exactly STARTING_HAND cards.
+
+        Every player starts with 8 cards, so PLAY must not begin while any
+        hand reads 7 or 10. Counts come from per-card band assignment (raw
+        clustering chains during dealing and cannot be used here). Falls
+        back, with a warning, to the earliest closest-to-all-8 frame.
+        """
+        # the deal happens at the START of the video, so registration prefers
+        # the EARLIEST acceptable window; a mid-game frame that happens to
+        # read 8s (after draws/plays) must not win over the actual deal
+        tolerable = max(1, self.players // 2)
+        best_i, best_dev, best_hands, hits = None, None, None, 0
+        for i, fr in enumerate(frames):
+            observed, _ = self._assign(fr["detections"])
+            dev = sum(abs(len(cs) - STARTING_HAND) for cs in observed.values())
+            if best_dev is None or dev < best_dev:
+                best_i, best_dev, best_hands = i, dev, observed
+            if dev == 0:
+                hits += 1
+                if hits >= REG_WINDOW:
+                    return i, {p: sorted(cs) for p, cs in observed.items()}
             else:
-                radii[p] = SEAT_RADIUS_FLOOR * 2
-        return radii
+                hits = 0
+            if dev <= tolerable and i >= REG_WINDOW:
+                # earliest near-perfect read wins over a later perfect one
+                self.warnings.append(
+                    f"registration: accepted early frame {i} with hand sizes "
+                    f"{ {p: len(cs) for p, cs in observed.items()} } "
+                    f"(deviation {dev} from all-{STARTING_HAND})")
+                return i, {p: sorted(cs) for p, cs in observed.items()}
+        sizes = {p: len(cs) for p, cs in best_hands.items()}
+        self.warnings.append(
+            f"registration: no window where every hand reads exactly "
+            f"{STARTING_HAND} cards; best frame {best_i} has hand sizes "
+            f"{sizes} - tracked hands start from there")
+        return best_i, {p: sorted(cs) for p, cs in best_hands.items()}
 
     def _anchor_piles(self, frames):
-        """Fixed draw-pile and discard-pile positions, learned once."""
-        ups = [_center(d) for fr in frames for d in fr["detections"]
-               if d["cls"] == "upside"]
+        ups = [_center(d) for fr in frames for d in fr["detections"] if d["cls"] == "upside"]
         if not ups:
             raise SystemExit("SETUP failed: draw pile (upside) never detected")
         draw = (_median([x for x, _ in ups]), _median([y for _, y in ups]))
+        pile_radius = self._diag * 0.9
 
-        # card size -> radius of a single pile spot
-        diags = [math.dist((d["xyxy"][0], d["xyxy"][1]), (d["xyxy"][2], d["xyxy"][3]))
-                 for fr in frames[:50] for d in fr["detections"] if d["cls"] == "card"]
-        pile_radius = _median(diags) * 0.9 if diags else 200.0
-
-        # discard anchor: card centers near the draw pile but outside every
-        # hand area, pooled across the video -> median position
         cand = []
         for fr in frames:
             for d in fr["detections"]:
@@ -171,35 +245,20 @@ class GameEngine:
                 c = _center(d)
                 if math.dist(c, draw) > pile_radius * 3.5:
                     continue
-                near_hand = any(
-                    math.dist(c, s["anchor"]) <= self._seat_radius[s["player"]]
-                    for s in self.seats)
-                if not near_hand and math.dist(c, draw) > pile_radius * 0.6:
+                if any(b.contains(c) for b in self.bands.values()):
+                    continue
+                if math.dist(c, draw) > pile_radius * 0.6:
                     cand.append(c)
         if cand:
             discard = (_median([x for x, _ in cand]), _median([y for _, y in cand]))
-        else:  # fallback: right next to the draw pile
+        else:
             discard = (draw[0] + pile_radius * 1.6, draw[1])
         return draw, discard, pile_radius
-
-    def _setup_report(self) -> dict[str, int]:
-        """Median per-seat card counts over the first SETUP_WINDOW frames."""
-        window: dict[str, list[int]] = {p: [] for p in self.turn_order}
-        for fr in self.frames[:SETUP_WINDOW]:
-            hands, _ = self._assign(fr["detections"])
-            for p, cards in hands.items():
-                window[p].append(len(cards))
-        return {p: _median(v) if v else 0 for p, v in window.items()}
 
     # ------------------------------------------- per-card region assignment
 
     def _assign(self, dets) -> tuple[dict[str, list[str]], dict | None]:
-        """Assign every classified card to a fixed region: discard / a seat.
-
-        No per-frame clustering — a card inside the discard spot is the pile
-        top, a card inside a seat's (expandable) area belongs to that hand,
-        everything else is ignored (mid-play cards, arms, glare).
-        """
+        """Observed hands (exclusive band membership) + the discard-spot top."""
         hands: dict[str, list[str]] = {p: [] for p in self.turn_order}
         pile: list[dict] = []
         for d in dets:
@@ -210,10 +269,14 @@ class GameEngine:
                 pile.append(d)
                 continue
             if math.dist(c, self.draw_anchor) <= self._pile_radius * 0.8:
-                continue  # sitting on the draw pile
-            seat = min(self.seats, key=lambda s: math.dist(s["anchor"], c))
-            if math.dist(seat["anchor"], c) <= self._seat_radius[seat["player"]]:
-                hands[seat["player"]].append(card_name(d))
+                continue
+            owners = [p for p, b in self.bands.items() if b.contains(c)]
+            if not owners:
+                continue
+            # exclusive: bands may only overlap at corners; the owner is the
+            # band the card sits most centrally inside (across its axis)
+            owner = min(owners, key=lambda p: self.bands[p].cross_dist(c))
+            hands[owner].append(card_name(d))
         for p in hands:
             hands[p].sort()
 
@@ -232,19 +295,45 @@ class GameEngine:
         if skip:
             i = (i + step) % self.players
         self.current = self.turn_order[i]
-        self._turn_start_counts[self.current] = self._smoothed(self.current)
 
-    def _smoothed(self, player: str) -> int:
+    def _smoothed_count(self, player: str) -> int:
         hist = self._count_hist[player]
-        return _median(hist) if hist else 0
+        return _median(hist) if hist else len(self.hand_state[player])
 
     # -------------------------------------------------------- PLAY events
 
-    def _apply_play(self, card: dict) -> str:
+    def _apply_play(self, card: dict) -> list[str]:
+        """The discard top changed: validate against the current player's
+        tracked hand, remove the played card, apply the action effect."""
         color, ctype = card.get("color"), card["type"]
         played_by = self.current
-        note = ""
+        name = top_name(card)
+        fired: list[str] = []
 
+        # constraint 3+4: the pile may only change to a card the player holds.
+        # Exact match first; the hand-view and pile-view classifications can
+        # disagree on one attribute, so a same-type or same-color relative is
+        # accepted as the played card before we call it a mistake.
+        hand_cards = self.hand_state[played_by]
+        if name in hand_cards:
+            hand_cards.remove(name)
+        else:
+            relatives = [c for c in hand_cards
+                         if c.endswith(f"_{ctype}") or c == ctype] or \
+                        ([c for c in hand_cards if c.startswith(f"{color}_")]
+                         if color not in (None, "multi", "unknown") else []) or \
+                        (["unknown_card"] if "unknown_card" in hand_cards else [])
+            if relatives:
+                hand_cards.remove(relatives[0])
+                note_rel = relatives[0]
+                fired.append(f"(played card read as {name}; matched {note_rel} "
+                             f"in {played_by}'s tracked hand)")
+            else:
+                fired.append(f"WARNING: discard changed to {name} which {played_by} "
+                             f"does not hold - misdetection or missed turn "
+                             f"(hand kept unchanged)")
+
+        note = ""
         if self.open_taki_color and color == self.open_taki_color:
             if ctype == "stop":
                 self._advance(skip=True)
@@ -280,62 +369,66 @@ class GameEngine:
             self.active_color = color
 
         self.last_card = card
-        return f"PLAY {color} {ctype} by {played_by}" + (f"  [{note}]" if note else "")
+        if len(self.hand_state[played_by]) == 1:
+            fired.append(f'{played_by} is on ONE card - must yell "one last card!"')
+        fired.insert(0, f"PLAY {color} {ctype} by {played_by}" + (f"  [{note}]" if note else ""))
+        return fired
 
     def _check_draw(self) -> str | None:
-        baseline = self._turn_start_counts.get(self.current)
-        now = self._smoothed(self.current)
-        if baseline is not None and now >= baseline + 1:
+        """Observed count of the CURRENT player rose above their tracked hand:
+        they drew. The newly observed card (if identifiable) is added."""
+        tracked = len(self.hand_state[self.current])
+        if self._smoothed_count(self.current) >= tracked + 1:
             drew = self.current
+            # identify the new card: observed multiset minus tracked multiset
+            obs = Counter(self._obs_hist[drew][-1]) if self._obs_hist[drew] else Counter()
+            new = list((obs - Counter(self.hand_state[drew])).elements())
+            gained = new[0] if len(new) >= 1 else "unknown_card"
+            self.hand_state[drew].append(gained)
+            self.hand_state[drew].sort()
             if self.pending_draw:
-                note = f"drew the accumulated {self.pending_draw} (plus_2 chain resolved)"
+                note = f"drew toward the accumulated {self.pending_draw} (plus_2 chain resolved)"
                 self.pending_draw = 0
             else:
                 note = "no legal play - drew 1"
             self._advance()
-            return f"DRAW by {drew}  [{note}]"
+            return f"DRAW by {drew} (+{gained})  [{note}]"
         return None
 
     # ---------------------------------------------------- per-frame update
 
-    def _believe(self, raw: dict[str, list[str]]) -> dict[str, list[str]]:
-        """Fold a raw per-frame observation into the stable hand belief.
-
-        The believed hand is the most frequent observation in the recent
-        window (ties -> the most recent one), so a frame where an arm hides
-        a row doesn't blank the state that surrounding frames agree on.
-        """
-        believed: dict[str, list[str]] = {}
-        for p, cards in raw.items():
-            self._hand_obs[p].append(tuple(cards))
-            window = list(self._hand_obs[p])
-            best = max(set(window), key=lambda t: (window.count(t),
-                                                   max(i for i, w in enumerate(window) if w == t)))
-            believed[p] = list(best)
-        return believed
-
     def update(self, frame: dict) -> list[str]:
+        self._frame_idx += 1
         dets = frame["detections"]
         self.draw_pile_present = any(d["cls"] == "upside" for d in dets)
 
-        raw_hands, top = self._assign(dets)
-        self.hands = self._believe(raw_hands)
-        for p, cards in self.hands.items():
+        observed, top = self._assign(dets)
+        for p, cards in observed.items():
+            self._obs_hist[p].append(cards)
             self._count_hist[p].append(len(cards))
 
         fired: list[str] = []
 
-        # ---- INIT: the start card must be colored; a wild start is the
-        #      user's "illegal start card - draw and replace" scenario
-        if self.phase in (Phase.SETUP, Phase.INIT):
+        # ---- SETUP: before the all-8 registration frame the game hasn't
+        #      started; hands aren't trusted yet
+        if self.phase is Phase.SETUP:
+            if self._frame_idx < self.reg_frame:
+                return [f"SETUP: registering players (waiting for every hand "
+                        f"to read exactly {STARTING_HAND} cards)"]
             self.phase = Phase.INIT
+            fired.append(f"REGISTERED {self.players} players with "
+                         f"{STARTING_HAND} cards each at frame {self._frame_idx}")
+            self.events.extend(fired)
+
+        # ---- INIT: the start card must be colored
+        if self.phase is Phase.INIT:
             if top and top["type"] not in WILDS and top.get("color") not in (None, "multi", "unknown"):
                 self.last_card = top
                 self.active_color = top["color"]
-                self._turn_start_counts[self.current] = self._smoothed(self.current)
                 self.phase = Phase.PLAY
-                fired.append(f"GAME START: colored card on discard ({top['color']} {top['type']})")
-                self.events.extend(fired)
+                msg = f"GAME START: colored card on discard ({top['color']} {top['type']})"
+                fired.append(msg)
+                self.events.append(msg)
             elif top:
                 fired.append(f"INIT: start card is a wild ({top['type']}) - "
                              "illegal start, waiting for a colored replacement")
@@ -343,7 +436,7 @@ class GameEngine:
                 fired.append("INIT: no card seen on the discard spot yet")
             return fired
 
-        # ---- PLAY: trigger A (discard top changed) with persistence
+        # ---- PLAY: trigger A (discard changed) with persistence filter
         if top is not None and top != self.last_card:
             needed = REVERT_PERSISTENCE if top == self._prev_card else TOP_PERSISTENCE
             if top == self._candidate:
@@ -352,7 +445,7 @@ class GameEngine:
                 self._candidate, self._candidate_streak = top, 1
             if self._candidate_streak >= needed:
                 self._prev_card = self.last_card
-                fired.append(self._apply_play(top))
+                fired.extend(self._apply_play(top))
                 self._candidate, self._candidate_streak = None, 0
         else:
             self._candidate, self._candidate_streak = None, 0
@@ -366,7 +459,7 @@ class GameEngine:
     # ------------------------------------------------------------- logging
 
     def frame_log(self, frame_name: str, fired: list[str]) -> str:
-        hand = self.hands.get(self.current, [])
+        hand = self.hand_state.get(self.current, [])
         lines = [
             f"frame: {frame_name}   phase: {self.phase.value}",
             f"players: {self.players}   turn order: {' -> '.join(self.turn_order)}",
@@ -375,17 +468,19 @@ class GameEngine:
             f"active color: {self.active_color or 'undeclared (wild on top)'}",
             f"pending plus_2 draw: {self.pending_draw}   draw pile: "
             + ("present" if self.draw_pile_present else "not detected"),
-            "hands:",
+            "hands (tracked):",
         ]
         for p in self.turn_order:
-            cards = self.hands.get(p, [])
+            cards = self.hand_state.get(p, [])
+            obs = self._smoothed_count(p)
+            drift = f"  [seen: {obs}]" if self.phase is Phase.PLAY and obs != len(cards) else ""
             marker = " <- turn" if p == self.current else ""
-            lines.append(f"  {p} ({len(cards)}): {', '.join(cards) or '(none visible)'}{marker}")
+            lines.append(f"  {p} ({len(cards)}): {', '.join(cards) or '(empty)'}{drift}{marker}")
         if fired:
             lines.append("events: " + "; ".join(fired))
 
         if self.phase is Phase.PLAY:
-            players_cards = {p: len(cs) for p, cs in self.hands.items()}
+            players_cards = {p: len(cs) for p, cs in self.hand_state.items()}
             plays = legal_plays(hand, self.last_card, self.active_color, self.pending_draw)
             ranked = rank_plays(plays, hand, players_cards, self.active_color,
                                 self.open_taki_color)
@@ -407,15 +502,14 @@ class GameEngine:
 # ----------------------------------------------------------------------- CLI
 
 def main(argv=None) -> None:
-    p = argparse.ArgumentParser(description="Phased TAKI game engine with per-frame logs.")
+    p = argparse.ArgumentParser(description="Event-sourced TAKI game engine with per-frame logs.")
     p.add_argument("--detections", default="outputs/detections_6229/detections.json",
                    help="per-frame detections JSON from main.py")
     p.add_argument("--out-dir", default="outputs/game_log")
     p.add_argument("--open-taki", action="store_true",
                    help="taki sequences are NOT closed ('closed taki' not announced)")
     p.add_argument("--players", type=int, default=None,
-                   help="known player count - anchors seats only from frames "
-                        "showing exactly this many well-formed hands")
+                   help="optional player-count hint for registration")
     args = p.parse_args(argv)
 
     with open(args.detections) as f:
@@ -424,16 +518,17 @@ def main(argv=None) -> None:
     engine = GameEngine(frames, open_taki_closed=not args.open_taki,
                         expected_players=args.players)
 
-    print(f"SETUP: {engine.players} players, turn order {' -> '.join(engine.turn_order)} "
-          f"(first = top-most hand)")
+    print(f"SETUP: {engine.players} players registered at frame {engine.reg_frame} "
+          f"(auto-detected via the all-{STARTING_HAND} rule)")
+    print(f"  turn order: {' -> '.join(engine.turn_order)} (first = top-most hand)")
     print(f"  draw pile anchored at {tuple(round(v) for v in engine.draw_anchor)}, "
           f"discard at {tuple(round(v) for v in engine.discard_anchor)}")
     for pl in engine.turn_order:
-        n = engine.setup_counts[pl]
-        r = engine._seat_radius[pl]
-        warn = "" if n == EXPECTED_HAND_AT_START else f"  (expected {EXPECTED_HAND_AT_START} at game start)"
-        print(f"  {pl}: {n} cards over the first {SETUP_WINDOW} frames, "
-              f"hand area r={r:.0f}px{warn}")
+        b = engine.bands[pl]
+        print(f"  {pl}: {engine.setup_counts[pl]} cards, "
+              f"{'horizontal' if b.axis == 'h' else 'vertical'} band")
+    for w in engine.warnings:
+        print(f"  WARNING: {w}")
 
     os.makedirs(args.out_dir, exist_ok=True)
     for fr in frames:
@@ -442,11 +537,12 @@ def main(argv=None) -> None:
             f.write(engine.frame_log(fr["frame"], fired))
 
     print(f"\nwrote {len(frames)} frame logs -> {args.out_dir}/")
-    print(f"events fired: {len(engine.events)}")
-    for e in engine.events[:15]:
+    warn = sum(1 for e in engine.events if e.startswith("WARNING"))
+    print(f"events fired: {len(engine.events)} ({warn} warnings)")
+    for e in engine.events[:18]:
         print(f"  {e}")
-    if len(engine.events) > 15:
-        print(f"  ... and {len(engine.events) - 15} more")
+    if len(engine.events) > 18:
+        print(f"  ... and {len(engine.events) - 18} more")
 
 
 if __name__ == "__main__":
