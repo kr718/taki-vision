@@ -110,7 +110,18 @@ def rank_plays(plays: list[str], hand: list[str], players_cards: dict[str, int],
         if ctype in NUMERIC:
             return 50, "numeric match"
         if ctype == "plus":
-            return 45, "plus: you must follow with one more card"
+            # a plus forces a second play by the same player; without a legal
+            # follow-up (same color, another plus, or a wild) it forces a draw
+            remaining = list(hand)
+            remaining.remove(card)
+            followups = [
+                c for c in remaining
+                if split_card(c)[0] == color            # same color as the plus
+                or split_card(c)[1] in ("plus", *WILDS)  # another plus / wild
+            ]
+            if followups:
+                return 65, f"plus: follow up with {followups[0]} (two cards this turn)"
+            return 25, "plus: NO follow-up in hand - you must draw after it"
         if ctype == "change_color":
             return 20, f"wild - save it; if played, declare {majority or 'your longest color'}"
         if ctype == "super_taki":

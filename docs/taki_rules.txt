@@ -59,10 +59,12 @@ change_color (wild):
     color until changed again.
 
 plus:
-  - The player must immediately play one more card (any legal card). If they
-    cannot, they draw one card instead.
-  (NOTE: "plus" effect was not specified by the project owner and is assumed
-   from standard TAKI rules — verify before relying on it.)
+  - The player must immediately play one more card (any legal card) — the
+    plus forces a second play by the same player.
+  - If they have NO legal follow-up card, they must draw one card instead.
+    Example: blue 1 is on top; a player plays blue plus but holds no other
+    playable card afterwards — they must draw, and only then does the turn
+    pass on.
 
 plus_2:
   - The next player must draw 2 cards — UNLESS they also hold a plus_2 (any
