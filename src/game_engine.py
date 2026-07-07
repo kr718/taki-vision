@@ -806,7 +806,19 @@ class GameEngine:
         if self._multi_draw is not None:
             drew, target, owed, deadline = self._multi_draw
             done = self._smoothed_count(drew) >= target
-            if done or self._frame_idx >= deadline:
+            # a PLAY observed on the discard during the hold means the
+            # drawing is over (some drawn cards may simply not be visible) -
+            # finalize the draw and let the play process, or real turns get
+            # swallowed while the hold waits for cards that never appear
+            played_during = False
+            if top is not None and top != self.last_card:
+                if top == self._candidate:
+                    self._candidate_streak += 1
+                else:
+                    self._candidate, self._candidate_streak = top, 1
+                if self._candidate_streak >= TOP_PERSISTENCE:
+                    played_during = True
+            if done or played_during or self._frame_idx >= deadline:
                 obs = Counter(self._obs_hist[drew][-1]) if self._obs_hist[drew] else Counter()
                 new = list((obs - Counter(self.hand_state[drew])).elements())
                 gained = new[:owed] + ["unknown_card"] * max(0, owed - len(new))
@@ -819,10 +831,19 @@ class GameEngine:
                     self._obs_hist[p].clear()
                     self._count_hist[p].clear()
                 self._advance()
-                suffix = "" if done else " (timeout - some cards may be unseen)"
+                if done:
+                    suffix = ""
+                elif played_during:
+                    suffix = " (closed by the next play - some cards unseen)"
+                else:
+                    suffix = " (timeout - some cards may be unseen)"
                 fired.append(f"DRAW finished by {drew} (+{', '.join(gained)})  "
                              f"[plus_2 chain resolved{suffix}]")
                 self._multi_draw = None
+                if played_during:
+                    self._prev_card = self.last_card
+                    fired.extend(self._apply_play(top))
+                self._candidate, self._candidate_streak = None, 0
                 self.events.extend(fired)
             return fired
 
