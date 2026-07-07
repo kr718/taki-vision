@@ -51,6 +51,7 @@ SMOOTH_WINDOW = 5            # frames of median smoothing on observed counts
 TOP_PERSISTENCE = 2          # frames a new discard top must persist
 REVERT_PERSISTENCE = 8       # frames for a reversion (A->B->A pile flicker)
 PLAY_HOLD_MAX = 8            # frames to wait for hand-count evidence of a play
+MULTI_DRAW_TIMEOUT = 24      # frames to wait for a multi-card draw to finish
 BAND_CROSS_TOL = 0.7         # band half-width, in card-diagonal units
 BAND_ALONG_GROWTH = 2.5      # how far a band may extend along its axis (diagonals)
 
@@ -152,6 +153,8 @@ class GameEngine:
         self._super_taki_pending = False
         self._draw_missing_streak = 0
         self._draw_lost_warned = False
+        # active multi-card draw: (player, target_count, cards_owed, deadline)
+        self._multi_draw: tuple[str, int, int, int] | None = None
 
         diags = [math.dist((d["xyxy"][0], d["xyxy"][1]), (d["xyxy"][2], d["xyxy"][3]))
                  for fr in frames[:80] for d in fr["detections"] if d["cls"] == "card"]
@@ -625,22 +628,24 @@ class GameEngine:
         tracked = len(self.hand_state[self.current])
         if self._smoothed_count(self.current) >= tracked + 1:
             drew = self.current
-            # identify the new card(s): observed multiset minus tracked multiset
+            if self.pending_draw:
+                # a resolved plus_2 chain draws N cards - that takes TIME, so
+                # the turn is HELD until the player finishes picking them up
+                # (their observed count reaches tracked + N, or a timeout)
+                n = self.pending_draw
+                self.pending_draw = 0
+                self._multi_draw = (drew, tracked + n, n,
+                                    self._frame_idx + MULTI_DRAW_TIMEOUT)
+                return (f"DRAW started by {drew}: drawing the accumulated {n} "
+                        f"cards (turn held until finished)")
+            # single draw: quick, resolve immediately
             obs = Counter(self._obs_hist[drew][-1]) if self._obs_hist[drew] else Counter()
             new = list((obs - Counter(self.hand_state[drew])).elements())
-            if self.pending_draw:
-                # a resolved plus_2 chain draws ALL accumulated cards at once
-                n = self.pending_draw
-                gained = new[:n] + ["unknown_card"] * max(0, n - len(new))
-                note = f"drew the accumulated {n} (plus_2 chain resolved)"
-                self.pending_draw = 0
-            else:
-                gained = [new[0] if new else "unknown_card"]
-                note = "no legal play - drew 1"
+            gained = [new[0] if new else "unknown_card"]
             self.hand_state[drew].extend(gained)
             self.hand_state[drew].sort()
             self._advance()
-            return f"DRAW by {drew} (+{', '.join(gained)})  [{note}]"
+            return f"DRAW by {drew} (+{', '.join(gained)})  [no legal play - drew 1]"
         return None
 
     # ---------------------------------------------------- per-frame update
@@ -722,6 +727,26 @@ class GameEngine:
                 self.hand_state[p].append(stable_extra)
                 self.hand_state[p].sort()
                 fired.append(f"(resolved an unknown card in {p}'s hand as {stable_extra})")
+
+        # ---- an active multi-card draw HOLDS the game: no plays, no other
+        #      draws, no turn change until the drawing player has picked up
+        #      everything they owe (or the timeout expires)
+        if self._multi_draw is not None:
+            drew, target, owed, deadline = self._multi_draw
+            done = self._smoothed_count(drew) >= target
+            if done or self._frame_idx >= deadline:
+                obs = Counter(self._obs_hist[drew][-1]) if self._obs_hist[drew] else Counter()
+                new = list((obs - Counter(self.hand_state[drew])).elements())
+                gained = new[:owed] + ["unknown_card"] * max(0, owed - len(new))
+                self.hand_state[drew].extend(gained)
+                self.hand_state[drew].sort()
+                self._advance()
+                suffix = "" if done else " (timeout - some cards may be unseen)"
+                fired.append(f"DRAW finished by {drew} (+{', '.join(gained)})  "
+                             f"[plus_2 chain resolved{suffix}]")
+                self._multi_draw = None
+                self.events.extend(fired)
+            return fired
 
         # ---- PLAY: trigger A (discard changed) with persistence filter AND
         #      the card-movement rule: a play only counts once the current
