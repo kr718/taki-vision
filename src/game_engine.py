@@ -50,6 +50,7 @@ REG_WINDOW = 3               # consecutive-ish frames the all-8 read must hold
 SMOOTH_WINDOW = 5            # frames of median smoothing on observed counts
 TOP_PERSISTENCE = 2          # frames a new discard top must persist
 REVERT_PERSISTENCE = 8       # frames for a reversion (A->B->A pile flicker)
+PLAY_HOLD_MAX = 8            # frames to wait for hand-count evidence of a play
 BAND_CROSS_TOL = 0.7         # band half-width, in card-diagonal units
 BAND_ALONG_GROWTH = 2.5      # how far a band may extend along its axis (diagonals)
 
@@ -70,6 +71,38 @@ def top_name(top: dict) -> str:
     if top["type"] in WILDS:
         return top["type"]
     return f"{top.get('color', 'unknown')}_{top['type']}"
+
+
+def _iou(a: dict, b: dict) -> float:
+    ax1, ay1, ax2, ay2 = a["xyxy"]
+    bx1, by1, bx2, by2 = b["xyxy"]
+    ix = max(0, min(ax2, bx2) - max(ax1, bx1))
+    iy = max(0, min(ay2, by2) - max(ay1, by1))
+    inter = ix * iy
+    if inter == 0:
+        return 0.0
+    area_a = (ax2 - ax1) * (ay2 - ay1)
+    area_b = (bx2 - bx1) * (by2 - by1)
+    return inter / (area_a + area_b - inter)
+
+
+def dedup_cards(cards: list[dict], iou_thr: float = 0.40) -> list[dict]:
+    """Drop double-detections of the same physical card.
+
+    Two heavily-overlapping boxes with the same type+color are one card
+    detected twice (the "red_4 registers twice" bug) — keep the higher
+    confidence one.
+    """
+    keep: list[dict] = []
+    for d in sorted(cards, key=lambda d: -d.get("conf", 0)):
+        dup = any(
+            k.get("type") == d.get("type") and k.get("color") == d.get("color")
+            and _iou(k, d) > iou_thr
+            for k in keep
+        )
+        if not dup:
+            keep.append(d)
+    return keep
 
 
 class Band:
@@ -116,31 +149,47 @@ class GameEngine:
                  for fr in frames[:80] for d in fr["detections"] if d["cls"] == "card"]
         self._diag = _median(diags) if diags else 180.0
 
-        # --- 1. seats anchored globally (well-segmented frames can be
-        #     anywhere in the video; early dealing frames rarely segment)
-        seats = anchor_seats(frames, expected=expected_players,
-                             min_hand=3, max_hand=10)
-        if not seats:
-            raise SystemExit("SETUP failed: no player hands found in the video")
-        self.players = len(seats)
-        if expected_players is None:
-            self.warnings.append(
-                f"player count auto-estimated as {self.players} from cluster "
-                f"statistics - pass --players to pin it (auto-N is unreliable "
-                f"on real games; deferred by design)")
+        # --- 1. draw-pile anchor (independent of hands)
+        ups = [_center(d) for fr in frames for d in fr["detections"] if d["cls"] == "upside"]
+        if not ups:
+            raise SystemExit("SETUP failed: draw pile (upside) never detected")
+        self.draw_anchor = (_median([x for x, _ in ups]), _median([y for _, y in ups]))
+        self._pile_radius = self._diag * 0.9
 
-        # --- 2. one-dimensional band per seat, from that seat's cards in the
-        #     well-segmented frames (cross-axis tight, along-axis extendable)
-        self.bands = self._build_bands(frames, seats)
+        # --- 2. SEED REGISTRATION (primary): each card + its 7 nearest
+        #     neighbours forms a candidate hand; a frame registers when the
+        #     table partitions into N clean groups of exactly 8. This both
+        #     finds the players (auto-N) and fixes their bands + hands.
+        seed = self._register_seed(frames, expected_players)
+        if seed is not None:
+            self.reg_frame, groups = seed
+            self.players = len(groups)
+            self.bands, start_hands = self._bands_from_groups(groups)
+            self.setup_mode = "seed-8"
+        else:
+            # fallback: global seat anchoring + band counting (older path)
+            self.warnings.append(
+                "seed registration found no frame that partitions into clean "
+                "groups of 8 - falling back to global seat anchoring")
+            seats = anchor_seats(frames, expected=expected_players,
+                                 min_hand=3, max_hand=10)
+            if not seats:
+                raise SystemExit("SETUP failed: no player hands found in the video")
+            self.players = len(seats)
+            if expected_players is None:
+                self.warnings.append(
+                    f"player count auto-estimated as {self.players} - pass "
+                    f"--players to pin it")
+            self.bands = self._build_bands(frames, seats)
+            self.setup_mode = "fallback"
         self.turn_order = list(self.bands)
 
-        # --- 3. pile anchors (bands exclude hand cards from the search)
-        self.draw_anchor, self.discard_anchor, self._pile_radius = self._anchor_piles(frames)
+        # --- 3. discard anchor (bands exclude hand cards from the search)
+        self.discard_anchor = self._anchor_discard(frames)
 
-        # --- 4. REGISTRATION: scan from the start for the window where every
-        #     band reads exactly STARTING_HAND cards (per-card assignment,
-        #     which works even where raw clustering chains during dealing)
-        self.reg_frame, start_hands = self._register(frames)
+        # --- 4. fallback path still needs a registration frame + hands
+        if seed is None:
+            self.reg_frame, start_hands = self._register(frames)
 
         # authoritative, event-sourced hands
         self.hand_state: dict[str, list[str]] = start_hands
@@ -160,6 +209,7 @@ class GameEngine:
         self._obs_hist = {p: deque(maxlen=SMOOTH_WINDOW) for p in self.turn_order}
         self._candidate: dict | None = None
         self._candidate_streak = 0
+        self._play_hold = 0
         self._prev_card: dict | None = None
         self.events: list[str] = []
 
@@ -230,30 +280,89 @@ class GameEngine:
             f"{sizes} - tracked hands start from there")
         return best_i, {p: sorted(cs) for p, cs in best_hands.items()}
 
-    def _anchor_piles(self, frames):
-        ups = [_center(d) for fr in frames for d in fr["detections"] if d["cls"] == "upside"]
-        if not ups:
-            raise SystemExit("SETUP failed: draw pile (upside) never detected")
-        draw = (_median([x for x, _ in ups]), _median([y for _, y in ups]))
-        pile_radius = self._diag * 0.9
+    def _register_seed(self, frames, expected: int | None):
+        """Seed grouping: a card and its 7 nearest neighbours = one hand.
 
+        A frame registers when every non-pile card lands in a clean group of
+        exactly STARTING_HAND chain-compact cards (leftovers allowed only in
+        the pile vicinity), stable for REG_WINDOW frames.
+        """
+        hits, last_n = 0, None
+        for i, fr in enumerate(frames):
+            cards = dedup_cards([d for d in fr["detections"]
+                                 if d["cls"] == "card" and "type" in d])
+            table = [d for d in cards
+                     if math.dist(_center(d), self.draw_anchor) > self._pile_radius * 0.8]
+            groupable = [d for d in table
+                         if math.dist(_center(d), self.draw_anchor) > self._pile_radius * 3.5]
+            if len(groupable) < STARTING_HAND * 2:
+                hits = 0
+                continue
+
+            unused = list(range(len(groupable)))
+            centers = [_center(d) for d in groupable]
+            groups, ok = [], True
+            while len(unused) >= STARTING_HAND:
+                # seed = the unused card with the tightest 7-nearest radius
+                def radius7(i0):
+                    ds = sorted(math.dist(centers[i0], centers[j])
+                                for j in unused if j != i0)
+                    return ds[STARTING_HAND - 2]
+                seed_i = min(unused, key=radius7)
+                near = sorted((j for j in unused if j != seed_i),
+                              key=lambda j: math.dist(centers[seed_i], centers[j]))
+                group = [seed_i] + near[:STARTING_HAND - 1]
+                # chain-compact: every member near another member (a real row)
+                if any(min(math.dist(centers[a], centers[b])
+                           for b in group if b != a) > self._diag * 1.6
+                       for a in group):
+                    ok = False
+                    break
+                groups.append([groupable[j] for j in group])
+                unused = [j for j in unused if j not in group]
+            if ok and unused:
+                ok = False  # leftover cards outside the pile vicinity
+            if not ok or len(groups) < 2 or (expected and len(groups) != expected):
+                hits = 0
+                continue
+            hits = hits + 1 if len(groups) == last_n or last_n is None else 1
+            last_n = len(groups)
+            if hits >= REG_WINDOW:
+                return i, groups
+        return None
+
+    def _bands_from_groups(self, groups):
+        """Bands + starting hands straight from the registration groups."""
+        cents = [Band(g, self._diag).center for g in groups]
+        cx = sum(x for x, _ in cents) / len(cents)
+        cy = sum(y for _, y in cents) / len(cents)
+        order = sorted(range(len(groups)),
+                       key=lambda i: math.atan2(cents[i][1] - cy, cents[i][0] - cx))
+        top_i = min(order, key=lambda i: cents[i][1])
+        order = order[order.index(top_i):] + order[:order.index(top_i)]
+        bands, hands = {}, {}
+        for seat_num, i in enumerate(order, start=1):
+            p = f"player_{seat_num}"
+            bands[p] = Band(groups[i], self._diag)
+            hands[p] = sorted(card_name(d) for d in groups[i])
+        return bands, hands
+
+    def _anchor_discard(self, frames):
         cand = []
         for fr in frames:
             for d in fr["detections"]:
                 if d["cls"] != "card":
                     continue
                 c = _center(d)
-                if math.dist(c, draw) > pile_radius * 3.5:
+                if math.dist(c, self.draw_anchor) > self._pile_radius * 3.5:
                     continue
                 if any(b.contains(c) for b in self.bands.values()):
                     continue
-                if math.dist(c, draw) > pile_radius * 0.6:
+                if math.dist(c, self.draw_anchor) > self._pile_radius * 0.6:
                     cand.append(c)
         if cand:
-            discard = (_median([x for x, _ in cand]), _median([y for _, y in cand]))
-        else:
-            discard = (draw[0] + pile_radius * 1.6, draw[1])
-        return draw, discard, pile_radius
+            return (_median([x for x, _ in cand]), _median([y for _, y in cand]))
+        return (self.draw_anchor[0] + self._pile_radius * 1.6, self.draw_anchor[1])
 
     # ------------------------------------------- per-card region assignment
 
@@ -261,9 +370,8 @@ class GameEngine:
         """Observed hands (exclusive band membership) + the discard-spot top."""
         hands: dict[str, list[str]] = {p: [] for p in self.turn_order}
         pile: list[dict] = []
-        for d in dets:
-            if d["cls"] != "card" or "type" not in d:
-                continue
+        cards = dedup_cards([d for d in dets if d["cls"] == "card" and "type" in d])
+        for d in cards:
             c = _center(d)
             if math.dist(c, self.discard_anchor) <= self._pile_radius:
                 pile.append(d)
@@ -436,19 +544,38 @@ class GameEngine:
                 fired.append("INIT: no card seen on the discard spot yet")
             return fired
 
-        # ---- PLAY: trigger A (discard changed) with persistence filter
+        # ---- PLAY: trigger A (discard changed) with persistence filter AND
+        #      the card-movement rule: a play only counts once the current
+        #      player's hand evidence shows a card actually left it
         if top is not None and top != self.last_card:
             needed = REVERT_PERSISTENCE if top == self._prev_card else TOP_PERSISTENCE
             if top == self._candidate:
                 self._candidate_streak += 1
             else:
                 self._candidate, self._candidate_streak = top, 1
+                self._play_hold = 0
             if self._candidate_streak >= needed:
-                self._prev_card = self.last_card
-                fired.extend(self._apply_play(top))
-                self._candidate, self._candidate_streak = None, 0
+                tracked = len(self.hand_state[self.current])
+                obs_now = (len(self._obs_hist[self.current][-1])
+                           if self._obs_hist[self.current] else tracked)
+                moved = (obs_now < tracked
+                         or self._smoothed_count(self.current) < tracked
+                         or top_name(top) in self.hand_state[self.current])
+                if moved or self._play_hold >= PLAY_HOLD_MAX:
+                    if not moved:
+                        fired.append(
+                            f"WARNING: discard changed but {self.current}'s hand "
+                            f"count never dropped - accepting the play after "
+                            f"{PLAY_HOLD_MAX} held frames")
+                    self._prev_card = self.last_card
+                    fired.extend(self._apply_play(top))
+                    self._candidate, self._candidate_streak = None, 0
+                    self._play_hold = 0
+                else:
+                    self._play_hold += 1
         else:
             self._candidate, self._candidate_streak = None, 0
+            self._play_hold = 0
             draw = self._check_draw()
             if draw:
                 fired.append(draw)
