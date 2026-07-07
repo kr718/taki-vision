@@ -498,11 +498,24 @@ class GameEngine:
             fired.append(f"(super taki color declared: {color})")
 
         # an unfinished taki sequence but a DIFFERENT color landed: the
-        # sequence was closed and the turn had already passed - this card
-        # belongs to the next player
+        # sequence was closed ("closed taki" announced) and the turn had
+        # already passed - this card belongs to the next player. The card
+        # that CLOSED the sequence takes effect as the last played card,
+        # so apply its action retroactively.
         if self.open_taki_color and color != self.open_taki_color:
-            fired.append(f"taki ({self.open_taki_color}) closed - turn passed")
+            seq_color = self.open_taki_color
             self.open_taki_color = None
+            closer = self.last_card["type"] if self.last_card else None
+            if closer == "change_direction":
+                self.direction = "CCW" if self.direction == "CW" else "CW"
+                fired.append(f"taki ({seq_color}) closed on change_direction - "
+                             f"its action applies: direction -> {self.direction}")
+            elif closer == "plus_2":
+                self.pending_draw += 2
+                fired.append(f"taki ({seq_color}) closed on plus_2 - its action "
+                             f"applies: pending draw -> {self.pending_draw}")
+            else:
+                fired.append(f"taki ({seq_color}) closed - turn passed")
             self._advance()
 
         played_by = self.current
@@ -533,17 +546,35 @@ class GameEngine:
 
         note = ""
         if self.open_taki_color and color == self.open_taki_color:
+            seq_color = self.open_taki_color
             if ctype == "stop":
                 self._advance(skip=True)
                 self.open_taki_color = None
                 note = "taki sequence ended on stop - next player skipped"
-            elif not self._has_color(played_by, self.open_taki_color):
-                note = (f"continues open taki ({self.open_taki_color}); no "
-                        f"{self.open_taki_color} cards left - turn passes")
+            elif not self._has_color(played_by, seq_color):
+                # the sequence ends here, and per the rules THE CLOSING CARD
+                # TAKES EFFECT as the last played card - the next player must
+                # respond to its action (e.g. a closing plus_2 starts a chain)
                 self.open_taki_color = None
-                self._advance()
+                if ctype == "plus_2":
+                    self.pending_draw += 2
+                    self._advance()
+                    note = (f"taki ({seq_color}) closed on plus_2 - its action "
+                            f"applies: pending draw -> {self.pending_draw}")
+                elif ctype == "change_direction":
+                    self.direction = "CCW" if self.direction == "CW" else "CW"
+                    self._advance()
+                    note = (f"taki ({seq_color}) closed on change_direction - "
+                            f"direction -> {self.direction}")
+                elif ctype == "plus":
+                    note = (f"taki ({seq_color}) closed on plus - same player "
+                            f"plays one more card")
+                else:
+                    self._advance()
+                    note = (f"continues open taki ({seq_color}); no "
+                            f"{seq_color} cards left - turn passes")
             else:
-                note = f"continues open taki ({self.open_taki_color})"
+                note = f"continues open taki ({seq_color})"
         elif ctype == "change_direction":
             self.direction = "CCW" if self.direction == "CW" else "CW"
             self._advance()
@@ -594,19 +625,22 @@ class GameEngine:
         tracked = len(self.hand_state[self.current])
         if self._smoothed_count(self.current) >= tracked + 1:
             drew = self.current
-            # identify the new card: observed multiset minus tracked multiset
+            # identify the new card(s): observed multiset minus tracked multiset
             obs = Counter(self._obs_hist[drew][-1]) if self._obs_hist[drew] else Counter()
             new = list((obs - Counter(self.hand_state[drew])).elements())
-            gained = new[0] if len(new) >= 1 else "unknown_card"
-            self.hand_state[drew].append(gained)
-            self.hand_state[drew].sort()
             if self.pending_draw:
-                note = f"drew toward the accumulated {self.pending_draw} (plus_2 chain resolved)"
+                # a resolved plus_2 chain draws ALL accumulated cards at once
+                n = self.pending_draw
+                gained = new[:n] + ["unknown_card"] * max(0, n - len(new))
+                note = f"drew the accumulated {n} (plus_2 chain resolved)"
                 self.pending_draw = 0
             else:
+                gained = [new[0] if new else "unknown_card"]
                 note = "no legal play - drew 1"
+            self.hand_state[drew].extend(gained)
+            self.hand_state[drew].sort()
             self._advance()
-            return f"DRAW by {drew} (+{gained})  [{note}]"
+            return f"DRAW by {drew} (+{', '.join(gained)})  [{note}]"
         return None
 
     # ---------------------------------------------------- per-frame update
