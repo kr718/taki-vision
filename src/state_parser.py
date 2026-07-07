@@ -65,35 +65,70 @@ def _centroid(cluster: list[dict]) -> tuple[float, float]:
 
 # ------------------------------------------------------------------ seats
 
-def anchor_seats(frames: list[dict]) -> list[dict]:
+def _kmeans(points: list[tuple[float, float]], k: int, iters: int = 25):
+    """Tiny deterministic k-means (farthest-point init) for seat centers."""
+    pts = points[:]
+    centers = [pts[0]]
+    while len(centers) < k:  # farthest-point initialization
+        centers.append(max(pts, key=lambda p: min(math.dist(p, c) for c in centers)))
+    for _ in range(iters):
+        groups: list[list] = [[] for _ in range(k)]
+        for p in pts:
+            groups[min(range(k), key=lambda i: math.dist(p, centers[i]))].append(p)
+        new = [
+            (sum(x for x, _ in g) / len(g), sum(y for _, y in g) / len(g)) if g else centers[i]
+            for i, g in enumerate(groups)
+        ]
+        if new == centers:
+            break
+        centers = new
+    return centers
+
+
+def anchor_seats(frames: list[dict], expected: int | None = None,
+                 min_hand: int = 1, max_hand: int = 99) -> list[dict]:
     """Establish fixed player seats.
 
-    Uses only frames whose hand-cluster count equals the video's modal count —
-    those are the correctly segmented frames (early frames often merge
-    adjacent hands, which would corrupt the anchors).
+    Uses only frames whose hand-cluster count equals `expected` (the player
+    count, if known) or the video's modal count — those are the correctly
+    segmented frames. `min_hand`/`max_hand` filter clusters that cannot be
+    hands: a real game's played-cards HISTORY ROW grows past any hand size
+    and would otherwise bridge into (or impersonate) a player's hand, and
+    singleton clusters are usually a card mid-play.
     """
     per_frame = []
     counts = Counter()
     for fr in frames:
         hands, _, _ = split_hands_and_discard(fr["detections"])
+        hands = [h for h in hands if min_hand <= len(h) <= max_hand]
         per_frame.append(hands)
         if hands:
             counts[len(hands)] += 1
     if not counts:
         return []
-    modal = counts.most_common(1)[0][0]
+    modal = expected or counts.most_common(1)[0][0]
+    if counts.get(modal, 0) == 0:
+        raise SystemExit(
+            f"no frame shows exactly {modal} well-formed hands "
+            f"(distribution: {dict(sorted(counts.items()))})"
+        )
 
-    centroids = [
-        {"xyxy": [c[0] - 1, c[1] - 1, c[0] + 1, c[1] + 1]}
+    points = [
+        c
         for hands in per_frame
         if len(hands) == modal
         for c in (_centroid(cl) for cl in hands)
     ]
-    # cluster pooled centroids; wide factor is fine, seats are far apart
-    seat_clusters = cluster_cards(centroids, link_factor=80.0)
-    # keep the `modal` best-supported seats
-    seat_clusters = sorted(seat_clusters, key=len, reverse=True)[:modal]
-    centers = [_centroid(c) for c in seat_clusters]
+    if expected is not None:
+        # player count is known: k-means the pooled centroids into exactly
+        # k seats. Chain clustering can merge two adjacent seats when their
+        # per-frame centroids drift toward each other; k-means cannot.
+        centers = _kmeans(points, expected)
+    else:
+        centroids = [{"xyxy": [c[0] - 1, c[1] - 1, c[0] + 1, c[1] + 1]} for c in points]
+        seat_clusters = cluster_cards(centroids, link_factor=80.0)
+        seat_clusters = sorted(seat_clusters, key=len, reverse=True)[:modal]
+        centers = [_centroid(c) for c in seat_clusters]
     cx = sum(x for x, _ in centers) / len(centers)
     cy = sum(y for _, y in centers) / len(centers)
     order = sorted(
