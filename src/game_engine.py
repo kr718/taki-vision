@@ -51,12 +51,13 @@ SMOOTH_WINDOW = 5            # frames of median smoothing on observed counts
 TOP_PERSISTENCE = 2          # frames a new discard top must persist
 REVERT_PERSISTENCE = 8       # frames for a reversion (A->B->A pile flicker)
 PLAY_HOLD_MAX = 8            # frames to wait for hand-count evidence of a play
-MULTI_DRAW_TIMEOUT = 24      # frames to wait for a multi-card draw to finish
+MULTI_DRAW_TIMEOUT = 48      # frames to wait for a multi-card draw to finish
 DRAW_PERSISTENCE = 4         # consecutive frames a +1 count must hold to be a draw
 CLASSIFIER_MIN_CONF = 0.55   # a classification below this is not real info
                              # (phantom edge boxes read ~0.4; real cards >0.9)
 BAND_CROSS_TOL = 0.7         # band half-width, in card-diagonal units
-BAND_ALONG_GROWTH = 2.5      # how far a band may extend along its axis (diagonals)
+BAND_ALONG_GROWTH = 4.5      # how far a band may extend along its axis (diagonals)
+                             # (must fit a hand that grows by a 4-card draw)
 
 
 class Phase(Enum):
@@ -864,6 +865,9 @@ class GameEngine:
             drift = f"  [seen: {obs}]" if self.phase is Phase.PLAY and obs != len(cards) else ""
             marker = " <- turn" if p == self.current else ""
             lines.append(f"  {p} ({len(cards)}): {', '.join(cards) or '(empty)'}{drift}{marker}")
+        if self._multi_draw is not None:
+            drew, _, owed, _ = self._multi_draw
+            lines.append(f">> {drew} IS DRAWING {owed} CARDS - turn held until finished <<")
         if fired:
             lines.append("events: " + "; ".join(fired))
 
