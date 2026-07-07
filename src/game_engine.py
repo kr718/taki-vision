@@ -52,6 +52,9 @@ TOP_PERSISTENCE = 2          # frames a new discard top must persist
 REVERT_PERSISTENCE = 8       # frames for a reversion (A->B->A pile flicker)
 PLAY_HOLD_MAX = 8            # frames to wait for hand-count evidence of a play
 MULTI_DRAW_TIMEOUT = 24      # frames to wait for a multi-card draw to finish
+DRAW_PERSISTENCE = 4         # consecutive frames a +1 count must hold to be a draw
+CLASSIFIER_MIN_CONF = 0.55   # a classification below this is not real info
+                             # (phantom edge boxes read ~0.4; real cards >0.9)
 BAND_CROSS_TOL = 0.7         # band half-width, in card-diagonal units
 BAND_ALONG_GROWTH = 2.5      # how far a band may extend along its axis (diagonals)
 
@@ -155,6 +158,8 @@ class GameEngine:
         self._draw_lost_warned = False
         # active multi-card draw: (player, target_count, cards_owed, deadline)
         self._multi_draw: tuple[str, int, int, int] | None = None
+        self._draw_streak = 0  # consecutive frames the current player reads +1
+        self._turn_baseline: int | None = None  # obs count at turn start
 
         diags = [math.dist((d["xyxy"][0], d["xyxy"][1]), (d["xyxy"][2], d["xyxy"][3]))
                  for fr in frames[:80] for d in fr["detections"] if d["cls"] == "card"]
@@ -348,7 +353,8 @@ class GameEngine:
         hits, last_n = 0, None
         for i, fr in enumerate(frames):
             cards = dedup_cards([d for d in fr["detections"]
-                                 if d["cls"] == "card" and "type" in d])
+                                 if d["cls"] == "card" and "type" in d
+                                 and d.get("type_conf", 0) >= CLASSIFIER_MIN_CONF])
             table = [d for d in cards
                      if math.dist(_center(d), self.draw_anchor) > self._pile_radius * 0.8]
             groupable = [d for d in table
@@ -441,7 +447,14 @@ class GameEngine:
         hands: dict[str, list[str]] = {p: [] for p in self.turn_order}
         hand_dets: dict[str, list[dict]] = {p: [] for p in self.turn_order}
         pile: list[dict] = []
-        cards = dedup_cards([d for d in dets if d["cls"] == "card" and "type" in d])
+        # a low-confidence classification is not real information: phantom
+        # boxes at the table edge classify weakly (e.g. a 0.42 "yellow_5")
+        # and must never enter a hand count or the pile
+        cards = dedup_cards([
+            d for d in dets
+            if d["cls"] == "card" and "type" in d
+            and d.get("type_conf", 0) >= CLASSIFIER_MIN_CONF
+        ])
         for d in cards:
             c = _center(d)
             if math.dist(c, self.discard_anchor) <= self._pile_radius:
@@ -476,6 +489,8 @@ class GameEngine:
         if skip:
             i = (i + step) % self.players
         self.current = self.turn_order[i]
+        self._draw_streak = 0
+        self._turn_baseline = None  # re-measured at the start of the new turn
 
     def _smoothed_count(self, player: str) -> int:
         hist = self._count_hist[player]
@@ -623,10 +638,31 @@ class GameEngine:
         return fired
 
     def _check_draw(self) -> str | None:
-        """Observed count of the CURRENT player rose above their tracked hand:
-        they drew. The newly observed card (if identifiable) is added."""
+        """The CURRENT player's observed count rose DURING THEIR TURN: they
+        drew. The count is measured against a baseline taken at the start of
+        the turn, so a standing observation drift (a miscount that was
+        already there when the turn began) can never pass the turn; the +1
+        must also PERSIST for DRAW_PERSISTENCE consecutive raw frames."""
+        hist = self._obs_hist[self.current]
+        if self._turn_baseline is None:
+            if len(hist) >= SMOOTH_WINDOW:
+                self._turn_baseline = _median([len(o) for o in hist])
+            return None
+        baseline = self._turn_baseline
         tracked = len(self.hand_state[self.current])
-        if self._smoothed_count(self.current) >= tracked + 1:
+        raw = len(hist[-1]) if hist else baseline
+        if raw >= baseline + 1:
+            self._draw_streak += 1
+        else:
+            self._draw_streak = 0
+        needed = DRAW_PERSISTENCE
+        if self.pending_draw and any(c.endswith("_plus_2")
+                                     for c in self.hand_state[self.current]):
+            # they hold an answer to the chain - playing it is far likelier
+            # than choosing to draw, so demand much longer draw evidence
+            needed = DRAW_PERSISTENCE * 5
+        if self._draw_streak >= needed \
+                and self._smoothed_count(self.current) >= baseline + 1:
             drew = self.current
             if self.pending_draw:
                 # a resolved plus_2 chain draws N cards - that takes TIME, so
@@ -740,12 +776,33 @@ class GameEngine:
                 gained = new[:owed] + ["unknown_card"] * max(0, owed - len(new))
                 self.hand_state[drew].extend(gained)
                 self.hand_state[drew].sort()
+                # the drawing period filled the observation windows with
+                # in-motion garbage (cards crossing bands mid-air) - flush
+                # them so no phantom draw fires on the next player
+                for p in self.turn_order:
+                    self._obs_hist[p].clear()
+                    self._count_hist[p].clear()
                 self._advance()
                 suffix = "" if done else " (timeout - some cards may be unseen)"
                 fired.append(f"DRAW finished by {drew} (+{', '.join(gained)})  "
                              f"[plus_2 chain resolved{suffix}]")
                 self._multi_draw = None
                 self.events.extend(fired)
+            return fired
+
+        # ---- rules-driven forced draw: a pending plus_2 chain with NO plus_2
+        #      in the current player's hand means they MUST draw the total -
+        #      no vision trigger needed (and none can misfire)
+        if (self.pending_draw and self._multi_draw is None
+                and not any(c.endswith("_plus_2") for c in self.hand_state[self.current])):
+            n = self.pending_draw
+            self.pending_draw = 0
+            tracked = len(self.hand_state[self.current])
+            self._multi_draw = (self.current, tracked + n, n,
+                                self._frame_idx + MULTI_DRAW_TIMEOUT)
+            fired.append(f"DRAW started by {self.current}: no plus_2 to answer "
+                         f"with - must draw the accumulated {n} (turn held)")
+            self.events.extend(fired)
             return fired
 
         # ---- PLAY: trigger A (discard changed) with persistence filter AND
