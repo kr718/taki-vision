@@ -469,10 +469,15 @@ class GameEngine:
             # exclusive: bands may only overlap at corners; the owner is the
             # band the card sits most centrally inside (across its axis)
             owner = min(owners, key=lambda p: self.bands[p].cross_dist(c))
-            hands[owner].append(card_name(d))
             hand_dets[owner].append(d)
-        for p in hands:
-            hands[p].sort()
+
+        # NEIGHBOUR RULE: a hand is one contiguous row - every card must sit
+        # near another card of the same hand. A detection inside the band's
+        # rectangle but chain-disconnected from the hand's main group is a
+        # ghost (reflection, glare, stray box) and is discarded.
+        for p, ds in hand_dets.items():
+            hand_dets[p] = self._largest_chain(ds)
+            hands[p] = sorted(card_name(d) for d in hand_dets[p])
         self._last_assign_dets = hand_dets
 
         top = None
@@ -480,6 +485,31 @@ class GameEngine:
             d = max(pile, key=lambda d: d.get("type_conf", 0))
             top = {"type": d["type"], "color": d.get("color", "unknown")}
         return hands, top
+
+    def _largest_chain(self, ds: list[dict]) -> list[dict]:
+        """Keep the largest chain-connected group of cards (link <= 1.7 diag);
+        isolated stragglers inside the band are artifacts, not hand cards."""
+        if len(ds) <= 1:
+            return ds
+        centers = [_center(d) for d in ds]
+        parent = list(range(len(ds)))
+
+        def find(i):
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        link = self._diag * 1.7
+        for i in range(len(ds)):
+            for j in range(i + 1, len(ds)):
+                if math.dist(centers[i], centers[j]) <= link:
+                    parent[find(i)] = find(j)
+        groups: dict[int, list[dict]] = {}
+        for i, d in enumerate(ds):
+            groups.setdefault(find(i), []).append(d)
+        return max(groups.values(),
+                   key=lambda g: (len(g), sum(d.get("conf", 0) for d in g)))
 
     # ------------------------------------------------------- turn helpers
 
@@ -647,7 +677,12 @@ class GameEngine:
         hist = self._obs_hist[self.current]
         if self._turn_baseline is None:
             if len(hist) >= SMOOTH_WINDOW:
-                self._turn_baseline = _median([len(o) for o in hist])
+                # never below the tracked count: a momentary dip at turn
+                # start must not make the normal count look like a draw,
+                # and a standing ghost must raise the bar, not the tracked
+                self._turn_baseline = max(
+                    _median([len(o) for o in hist]),
+                    len(self.hand_state[self.current]))
             return None
         baseline = self._turn_baseline
         tracked = len(self.hand_state[self.current])
