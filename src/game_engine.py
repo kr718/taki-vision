@@ -59,13 +59,17 @@ class GameEngine:
 
     # ------------------------------------------------------------- SETUP
 
-    def __init__(self, frames: list[dict], open_taki_closed: bool = True):
+    def __init__(self, frames: list[dict], open_taki_closed: bool = True,
+                 expected_players: int | None = None):
         self.phase = Phase.SETUP
         self.frames = frames
         self.open_taki_closed = open_taki_closed
 
-        # 1-2. players + their cards: seats anchored from well-segmented frames
-        self.seats = anchor_seats(frames)
+        # 1-2. players + their cards: seats anchored from well-segmented
+        # frames. A hand is 3..10 cards (setup deals 8; the played-cards
+        # history row and mid-play singletons are excluded from anchoring).
+        self.seats = anchor_seats(frames, expected=expected_players,
+                                  min_hand=3, max_hand=10)
         if not self.seats:
             raise SystemExit("SETUP failed: no player hands found in the video")
         self.players = len(self.seats)
@@ -275,12 +279,16 @@ def main(argv=None) -> None:
     p.add_argument("--out-dir", default="outputs/game_log")
     p.add_argument("--open-taki", action="store_true",
                    help="taki sequences are NOT closed ('closed taki' not announced)")
+    p.add_argument("--players", type=int, default=None,
+                   help="known player count - anchors seats only from frames "
+                        "showing exactly this many well-formed hands")
     args = p.parse_args(argv)
 
     with open(args.detections) as f:
         frames = json.load(f)
 
-    engine = GameEngine(frames, open_taki_closed=not args.open_taki)
+    engine = GameEngine(frames, open_taki_closed=not args.open_taki,
+                        expected_players=args.players)
 
     # SETUP report
     sizes = {p: len(assign_hands(frames[0]["detections"], engine.seats).get(p, []))
