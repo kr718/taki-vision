@@ -42,6 +42,9 @@ def main(argv=None) -> None:
     p.add_argument("--players", type=int, default=None, help="known player count")
     p.add_argument("--conf", type=float, default=0.08,
                    help="low confidence threshold for the rescue pass")
+    p.add_argument("--rescue-hands", type=int, default=0, metavar="N",
+                   help="also rescue missed cards inside hand bands over the "
+                        "first N frames (registration window)")
     p.add_argument("--out", default=None, help="output JSON (default: overwrite input)")
     args = p.parse_args(argv)
 
@@ -105,11 +108,62 @@ def main(argv=None) -> None:
         frames[i]["detections"].append(best)
         rescued += 1
 
+    # ---- optional: rescue missed cards inside the hand bands during the
+    #      registration window (zoomed low-conf pass per under-8 band)
+    hand_rescued = 0
+    if args.rescue_hands > 0:
+        from src.game_engine import STARTING_HAND, _iou, dedup_cards
+
+        for i in range(min(args.rescue_hands, len(frames))):
+            fr = frames[i]
+            observed, _ = engine._assign(fr["detections"])
+            for player, cards in observed.items():
+                if len(cards) >= STARTING_HAND:
+                    continue
+                b = engine.bands[player]
+                if b.axis == "h":
+                    x0, y0, x1, y1 = b.along_lo, b.cross_lo, b.along_hi, b.cross_hi
+                else:
+                    x0, y0, x1, y1 = b.cross_lo, b.along_lo, b.cross_hi, b.along_hi
+                cap.set(cv2.CAP_PROP_POS_FRAMES, i * args.skip)
+                ok, img = cap.read()
+                if not ok:
+                    continue
+                h, w = img.shape[:2]
+                m = int(engine._pile_radius * 0.5)
+                cx0, cy0 = max(0, int(x0) - m), max(0, int(y0) - m)
+                cx1, cy1 = min(w, int(x1) + m), min(h, int(y1) + m)
+                crop = img[cy0:cy1, cx0:cx1]
+                if crop.size == 0:
+                    continue
+                existing = [d for d in fr["detections"] if d["cls"] == "card"]
+                for d in detector.detect(crop):
+                    if d["cls"] != "card":
+                        continue
+                    g = {**d, "xyxy": [d["xyxy"][0] + cx0, d["xyxy"][1] + cy0,
+                                       d["xyxy"][2] + cx0, d["xyxy"][3] + cy0]}
+                    if not b.contains(_center(g)):
+                        continue
+                    if any(_iou(g, e) > 0.40 for e in existing):
+                        continue  # already detected by the normal pass
+                    card_img = crop_with_margin(img, g["xyxy"])
+                    if card_img is None:
+                        continue
+                    g.update(classifier.classify([card_img])[0])
+                    g.update(dominant_color(img, g["xyxy"]))
+                    g["rescued"] = True
+                    fr["detections"].append(g)
+                    existing.append(g)
+                    hand_rescued += 1
+
     cap.release()
     out = args.out or args.detections
     with open(out, "w") as f:
         json.dump(frames, f, indent=2)
     print(f"rescued {rescued}/{len(missing)} missing discard cards -> {out}")
+    if args.rescue_hands:
+        print(f"rescued {hand_rescued} missed hand cards in the first "
+              f"{args.rescue_hands} frames")
 
 
 if __name__ == "__main__":

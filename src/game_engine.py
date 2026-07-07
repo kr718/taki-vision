@@ -96,8 +96,11 @@ def dedup_cards(cards: list[dict], iou_thr: float = 0.40) -> list[dict]:
     keep: list[dict] = []
     for d in sorted(cards, key=lambda d: -d.get("conf", 0)):
         dup = any(
-            k.get("type") == d.get("type") and k.get("color") == d.get("color")
-            and _iou(k, d) > iou_thr
+            (_iou(k, d) > iou_thr
+             and k.get("type") == d.get("type") and k.get("color") == d.get("color"))
+            # near-total overlap is one physical card even when the two boxes
+            # were CLASSIFIED differently (double-box with disagreeing labels)
+            or _iou(k, d) > 0.65
             for k in keep
         )
         if not dup:
@@ -191,7 +194,36 @@ class GameEngine:
         if seed is None:
             self.reg_frame, start_hands = self._register(frames)
 
-        # authoritative, event-sourced hands
+        # authoritative, event-sourced hands — the rules GUARANTEE 8 cards per
+        # player at the start, so the count is enforced by construction:
+        # detector misses become unknown_card placeholders whose identities
+        # resolve later (plays and draws prefer consuming unknown_card)
+        for p, cs in start_hands.items():
+            if len(cs) < STARTING_HAND:
+                missing = STARTING_HAND - len(cs)
+                cs.extend(["unknown_card"] * missing)
+                self.warnings.append(
+                    f"{p} registered {STARTING_HAND - missing} visible cards - "
+                    f"padded to {STARTING_HAND} with {missing} unknown_card "
+                    f"(rule: every player starts with 8)")
+            elif len(cs) > STARTING_HAND:
+                # the rule says exactly 8: drop the weakest reads (phantom
+                # low-confidence boxes) down to the guaranteed count
+                self._assign(frames[self.reg_frame]["detections"])
+                dets = sorted(self._last_assign_dets.get(p, []),
+                              key=lambda d: -d.get("conf", 0))
+                if len(dets) >= STARTING_HAND:
+                    kept = sorted(card_name(d) for d in dets[:STARTING_HAND])
+                    dropped = len(cs) - STARTING_HAND
+                    start_hands[p] = kept
+                    self.warnings.append(
+                        f"{p} registered {len(cs)} cards (> {STARTING_HAND}) - "
+                        f"dropped the {dropped} lowest-confidence read(s) "
+                        f"(rule: every player starts with 8)")
+                else:
+                    self.warnings.append(
+                        f"{p} registered {len(cs)} cards (> {STARTING_HAND}) - "
+                        f"kept as-is; check for band bleed")
         self.hand_state: dict[str, list[str]] = start_hands
         self.setup_counts = {p: len(cs) for p, cs in start_hands.items()}
 
@@ -239,7 +271,19 @@ class GameEngine:
                 a = next(s["anchor"] for s in seats if s["player"] == orig)
                 cards = [{"xyxy": [a[0] - self._diag, a[1] - self._diag,
                                    a[0] + self._diag, a[1] + self._diag]}]
-            bands[f"player_{seat_num}"] = Band(cards, self._diag)
+            # ROBUST TRIM: pooled frames occasionally include merged clusters,
+            # which would bloat the band until it swallows neighbouring hands.
+            # A hand is one row/column: keep only cards near the cross-axis
+            # median before fixing the band geometry.
+            centers = [_center(d) for d in cards]
+            xs = [x for x, _ in centers]
+            ys = [y for _, y in centers]
+            horizontal = (max(xs) - min(xs)) >= (max(ys) - min(ys))
+            cross_vals = ys if horizontal else xs
+            med = _median(cross_vals)
+            trimmed = [d for d, cv in zip(cards, cross_vals)
+                       if abs(cv - med) <= self._diag * 0.8]
+            bands[f"player_{seat_num}"] = Band(trimmed or cards, self._diag)
         return bands
 
     def _register(self, frames):
@@ -255,6 +299,7 @@ class GameEngine:
         # read 8s (after draws/plays) must not win over the actual deal
         tolerable = max(1, self.players // 2)
         best_i, best_dev, best_hands, hits = None, None, None, 0
+        first_tol: tuple | None = None   # earliest near-perfect candidate
         for i, fr in enumerate(frames):
             observed, _ = self._assign(fr["detections"])
             dev = sum(abs(len(cs) - STARTING_HAND) for cs in observed.values())
@@ -266,13 +311,18 @@ class GameEngine:
                     return i, {p: sorted(cs) for p, cs in observed.items()}
             else:
                 hits = 0
-            if dev <= tolerable and i >= REG_WINDOW:
-                # earliest near-perfect read wins over a later perfect one
+            if dev <= tolerable and i >= REG_WINDOW and first_tol is None:
+                first_tol = (i, dev, observed)
+            # give a PERFECT window a grace period to appear before settling
+            # for the near-perfect candidate
+            if first_tol is not None and i >= first_tol[0] + 60:
+                ti, tdev, thands = first_tol
                 self.warnings.append(
-                    f"registration: accepted early frame {i} with hand sizes "
-                    f"{ {p: len(cs) for p, cs in observed.items()} } "
-                    f"(deviation {dev} from all-{STARTING_HAND})")
-                return i, {p: sorted(cs) for p, cs in observed.items()}
+                    f"registration: accepted early frame {ti} with hand sizes "
+                    f"{ {p: len(cs) for p, cs in thands.items()} } "
+                    f"(deviation {tdev} from all-{STARTING_HAND}; no perfect "
+                    f"window appeared within the grace period)")
+                return ti, {p: sorted(cs) for p, cs in thands.items()}
         sizes = {p: len(cs) for p, cs in best_hands.items()}
         self.warnings.append(
             f"registration: no window where every hand reads exactly "
@@ -348,18 +398,30 @@ class GameEngine:
         return bands, hands
 
     def _anchor_discard(self, frames):
-        cand = []
-        for fr in frames:
-            for d in fr["detections"]:
-                if d["cls"] != "card":
-                    continue
-                c = _center(d)
-                if math.dist(c, self.draw_anchor) > self._pile_radius * 3.5:
-                    continue
-                if any(b.contains(c) for b in self.bands.values()):
-                    continue
-                if math.dist(c, self.draw_anchor) > self._pile_radius * 0.6:
-                    cand.append(c)
+        """Discard anchor from the EARLY window: at game start the start card
+        sits alone on the true spot; mid-game tosses land offset and would
+        smear a whole-video median."""
+        def collect(seg):
+            cand = []
+            for fr in seg:
+                for d in fr["detections"]:
+                    if d["cls"] != "card":
+                        continue
+                    c = _center(d)
+                    if math.dist(c, self.draw_anchor) > self._pile_radius * 3.5:
+                        continue
+                    if any(b.contains(c) for b in self.bands.values()):
+                        continue
+                    if math.dist(c, self.draw_anchor) > self._pile_radius * 0.6:
+                        cand.append(c)
+            return cand
+
+        early = collect(frames[:max(30, len(frames) // 5)])
+        cand = early if len(early) >= 5 else collect(frames)
+        if len(early) < 5:
+            self.warnings.append(
+                "discard anchor: too few early sightings on the spot - "
+                "anchored from the whole video instead")
         if cand:
             return (_median([x for x, _ in cand]), _median([y for _, y in cand]))
         return (self.draw_anchor[0] + self._pile_radius * 1.6, self.draw_anchor[1])
@@ -369,6 +431,7 @@ class GameEngine:
     def _assign(self, dets) -> tuple[dict[str, list[str]], dict | None]:
         """Observed hands (exclusive band membership) + the discard-spot top."""
         hands: dict[str, list[str]] = {p: [] for p in self.turn_order}
+        hand_dets: dict[str, list[dict]] = {p: [] for p in self.turn_order}
         pile: list[dict] = []
         cards = dedup_cards([d for d in dets if d["cls"] == "card" and "type" in d])
         for d in cards:
@@ -385,8 +448,10 @@ class GameEngine:
             # band the card sits most centrally inside (across its axis)
             owner = min(owners, key=lambda p: self.bands[p].cross_dist(c))
             hands[owner].append(card_name(d))
+            hand_dets[owner].append(d)
         for p in hands:
             hands[p].sort()
+        self._last_assign_dets = hand_dets
 
         top = None
         if pile:
@@ -543,6 +608,30 @@ class GameEngine:
             else:
                 fired.append("INIT: no card seen on the discard spot yet")
             return fired
+
+        # ---- resolve unknown_card placeholders: when vision STABLY sees a
+        #      card that isn't in a player's tracked hand while an
+        #      unknown_card slot is open, give the unknown its identity
+        #      (count unchanged - naming only, so the invariant holds)
+        for p in self.turn_order:
+            if "unknown_card" not in self.hand_state[p]:
+                continue
+            window = list(self._obs_hist[p])
+            if len(window) < 3:
+                continue
+            known = Counter(c for c in self.hand_state[p] if c != "unknown_card")
+            stable_extra = None
+            for cand_card in set(window[-1]):
+                extra = Counter(window[-1]) - known
+                if cand_card in extra and sum(
+                        1 for obs in window if cand_card in (Counter(obs) - known)) >= 3:
+                    stable_extra = cand_card
+                    break
+            if stable_extra:
+                self.hand_state[p].remove("unknown_card")
+                self.hand_state[p].append(stable_extra)
+                self.hand_state[p].sort()
+                fired.append(f"(resolved an unknown card in {p}'s hand as {stable_extra})")
 
         # ---- PLAY: trigger A (discard changed) with persistence filter AND
         #      the card-movement rule: a play only counts once the current
