@@ -65,6 +65,24 @@ YOLO classifier (card type) + hue voting (card color) on each crop.
      → keep state, retry next frame ─┴──────────────────────────────┘
 ```
 
+## Event-sourced state (v2 refinements)
+
+1. **All-8 registration** — every player starts with exactly 8 cards, so
+   PLAY cannot begin until a window where every hand reads 8 (per-card band
+   assignment; raw clustering chains during dealing). Earliest near-perfect
+   window wins; deviations are warned.
+2. **One-dimensional hand bands** — a horizontal hand owns a tight y-band
+   and may only extend along x (vice versa for vertical); a card belongs to
+   at most ONE band, so adjacent hands never steal cards.
+3. **Play validation** — the discard may only change to a card the current
+   player holds. Exact name first, then a same-type/same-color relative
+   (hand-view vs pile-view classification can disagree on one attribute),
+   else a WARNING — hands never mutate silently.
+4. **Hands change only through events** — PLAY removes the played card from
+   the current player; DRAW adds the newly observed card. One player per
+   transition; a frame where an arm hides a row cannot change anyone's
+   cards. Vision is evidence, not truth.
+
 ## State variables (held at all times)
 
 | Variable        | Meaning                                                |
