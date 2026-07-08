@@ -237,6 +237,15 @@ def must_draw_chain(s: GameState) -> bool:
             and not any(split_card(c)[1] == "plus_2" for c in s.hands[s.current]))
 
 
+# --------------------------------------------------------------- standings
+
+def favorite_to_win(hands: dict[str, list[str]]) -> tuple[list[str], int]:
+    """The player(s) closest to winning: fewest cards in hand (goal: zero).
+    Returns (favorites, card_count) - more than one favorite means a tie."""
+    fewest = min(len(h) for h in hands.values())
+    return [p for p, h in hands.items() if len(h) == fewest], fewest
+
+
 # ------------------------------------------------------------ recommending
 
 def recommend(s: GameState) -> list[tuple[str, str]]:

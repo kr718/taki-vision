@@ -305,6 +305,14 @@ class GameEngine:
             drift = f"  [seen: {seen}]" if self.started and seen != len(cards) else ""
             mark = " <- turn" if p == s.current else ""
             lines.append(f"  {p} ({len(cards)}): {', '.join(cards) or '(empty)'}{drift}{mark}")
+        if self.started:
+            favs, n = R.favorite_to_win(s.hands)
+            if n == 0:
+                lines.append(f"WINNER: {favs[0]}")
+            elif len(favs) == 1:
+                lines.append(f"favorite to win: {favs[0]} ({n} cards left)")
+            else:
+                lines.append(f"favorite to win: tie - {', '.join(favs)} ({n} cards each)")
         if self.turn is Turn.DRAWING and self._drawing:
             player, _, owed, _ = self._drawing
             lines.append(f">> {player} IS DRAWING {owed} CARDS - turn held <<")
