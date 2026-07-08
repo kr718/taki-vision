@@ -237,6 +237,33 @@ def must_draw_chain(s: GameState) -> bool:
             and not any(split_card(c)[1] == "plus_2" for c in s.hands[s.current]))
 
 
+# ------------------------------------------------------------- provenance
+
+def ownership(hand: list[str], card: str) -> str:
+    """How strongly the hand supports having just played `card`.
+
+    "exact"    - the exact card is in the hand
+    "relative" - a same-type or same-color card is (the pile classifier and
+                 the hand classifier can disagree on one attribute), or an
+                 unknown_card placeholder could be it
+    "none"     - nothing in the hand could plausibly be this card
+
+    The arbiter uses this to gate play commits: the discard may only change
+    to a card that CAME FROM the current player's hand - a misread that no
+    one could have played must never rewrite the game.
+    """
+    if card in hand:
+        return "exact"
+    color, ctype = split_card(card)
+    if any(split_card(c)[1] == ctype for c in hand):
+        return "relative"
+    if color and any(c.startswith(f"{color}_") for c in hand):
+        return "relative"
+    if UNKNOWN in hand:
+        return "relative"
+    return "none"
+
+
 # --------------------------------------------------------------- standings
 
 def favorite_to_win(hands: dict[str, list[str]]) -> tuple[list[str], int]:
