@@ -32,6 +32,11 @@ TOP_PERSISTENCE = 2       # frames a new discard top must persist
 REVERT_PERSISTENCE = 8    # frames for an A->B->A pile reversion
 PLAY_HOLD_MAX = 8         # frames waiting for card-movement evidence
 DRAW_PERSISTENCE = 4      # frames a +1 count must persist to be a draw
+VANISH_PERSISTENCE = 4    # frames a -1 count must persist for an identical-
+                          # card play (deck has two copies of every card:
+                          # playing a blue_3 ONTO a blue_3 never changes the
+                          # top name, so the evidence is the card leaving
+                          # the current player's hand area)
 RESPONSE_BIAS = 5         # x longer draw evidence when a plus_2 answer is held
 DRAW_TIMEOUT = 48         # frames before a multi-draw hold gives up
 UNKNOWN_STABLE = 3        # observations before an unknown gets an identity
@@ -61,6 +66,7 @@ class GameEngine:
         self._prev_top: str | None = None
         self._play_hold = 0
         self._draw_streak = 0
+        self._vanish_streak = 0
         self._turn_baseline: int | None = None
         self._drawing: tuple[str, int, int, int] | None = None  # player, target, owed, deadline
 
@@ -158,6 +164,17 @@ class GameEngine:
                 self._play_hold += 1
             return fired
 
+        # trigger A2: IDENTICAL-CARD PLAY - the current player holds a copy
+        # of the exact top card and played it: the top name never changes,
+        # so the evidence is that specific card leaving their hand area
+        if self._identical_play_confirmed():
+            top = s.top
+            fired.append(f"PLAY {top} by {s.current} (identical card - top unchanged)")
+            fired += R.apply_play(s, top)
+            self._reset_top_gates()
+            self._reset_turn_gates()
+            return fired
+
         # trigger B: the current player's count rose DURING their turn
         draw = self._draw_confirmed()
         if draw:
@@ -188,6 +205,26 @@ class GameEngine:
             self._play_hold = 0
         needed = REVERT_PERSISTENCE if top == self._prev_top else TOP_PERSISTENCE
         return self._streak >= needed
+
+    def _identical_play_confirmed(self) -> bool:
+        """The current player holds a copy of the exact top card, and for
+        VANISH_PERSISTENCE frames their hand reads exactly one card short
+        with THAT card being the one missing. Requiring the specific card
+        (not just a count drop) keeps arm-occlusion from faking a play."""
+        s = self.state
+        hand = s.hands[s.current]
+        if s.top is None or s.top not in hand:
+            self._vanish_streak = 0
+            return False
+        latest = self.belief.latest(s.current)
+        one_short = len(latest) == len(hand) - 1
+        top_missing = s.top in (Counter(hand) - Counter(latest))
+        if one_short and top_missing:
+            self._vanish_streak += 1
+        else:
+            self._vanish_streak = 0
+        return (self._vanish_streak >= VANISH_PERSISTENCE
+                and self.belief.count(s.current) <= len(hand) - 1)
 
     def _draw_confirmed(self) -> bool:
         s = self.state
@@ -242,6 +279,7 @@ class GameEngine:
 
     def _reset_turn_gates(self):
         self._draw_streak = 0
+        self._vanish_streak = 0
         self._turn_baseline = None
 
     # ------------------------------------------------------------ logging

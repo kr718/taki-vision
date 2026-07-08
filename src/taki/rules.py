@@ -212,6 +212,8 @@ def apply_play(s: GameState, card: str) -> list[str]:
     s.top = card
     if removed is not None and len(s.hands[player]) == 1:
         notes.append(f'{player} is on ONE card - must yell "one last card!"')
+    if removed is not None and len(s.hands[player]) == 0:
+        notes.append(f"{player} has NO cards left - WINNER!")
     return notes
 
 
