@@ -108,6 +108,16 @@ def test_tolerant_matching_and_one_last_card():
     assert s.hands["player_1"] == ["red_7"]
 
 
+def test_favorite_to_win():
+    from src.taki.rules import favorite_to_win
+    favs, n = favorite_to_win({"player_1": ["a", "b"], "player_2": ["c", "d", "e"]})
+    assert favs == ["player_1"] and n == 2
+    favs, n = favorite_to_win({"player_1": ["a"], "player_2": ["b"]})
+    assert set(favs) == {"player_1", "player_2"} and n == 1   # tie
+    favs, n = favorite_to_win({"player_1": [], "player_2": ["b"]})
+    assert favs == ["player_1"] and n == 0                     # winner
+
+
 def test_plus_followup_recommendation():
     s = game(turn_order=["player_1", "player_2"],
              hands={"player_1": ["blue_plus"], "player_2": ["a_b"] * 5},
