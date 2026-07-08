@@ -29,7 +29,15 @@ from src.taki import perception as P
 from src.taki import rules as R
 
 TOP_PERSISTENCE = 2       # frames a new discard top must persist
+RELATIVE_PERSISTENCE = 6  # frames when the current player only holds a
+                          # RELATIVE of the read (likely a pile misread:
+                          # the true reading, exact in the hand, needs just
+                          # TOP_PERSISTENCE and wins the race)
+UNOWNED_PERSISTENCE = 16  # frames when NOTHING in the hand could be the
+                          # read - near-certain misclassification
 REVERT_PERSISTENCE = 8    # frames for an A->B->A pile reversion
+MIN_EVENT_GAP = 2         # frames between committed events: two plays can
+                          # never happen one frame apart in a real game
 PLAY_HOLD_MAX = 8         # frames waiting for card-movement evidence
 DRAW_PERSISTENCE = 4      # frames a +1 count must persist to be a draw
 VANISH_PERSISTENCE = 4    # frames a -1 count must persist for an identical-
@@ -68,6 +76,7 @@ class GameEngine:
         self._draw_streak = 0
         self._vanish_streak = 0
         self._turn_baseline: int | None = None
+        self._last_commit_idx = -MIN_EVENT_GAP  # frame of the last committed event
         self._drawing: tuple[str, int, int, int] | None = None  # player, target, owed, deadline
 
     # ------------------------------------------------------------ stepping
@@ -115,6 +124,10 @@ class GameEngine:
         """Noisy evidence -> committed events. The only trust boundary."""
         s = self.state
         fired: list[str] = []
+        # no two committed events within MIN_EVENT_GAP frames: evidence keeps
+        # accruing below, but commits wait - a real game cannot produce two
+        # plays one frame apart
+        gap_ok = self.frame_idx - self._last_commit_idx >= MIN_EVENT_GAP
 
         # === state: DRAWING - the hold blocks everything, with 3 exits ===
         if self.turn is Turn.DRAWING:
@@ -129,6 +142,7 @@ class GameEngine:
                 self._reset_turn_gates()
                 self.turn = Turn.AWAITING_PLAY
                 self._drawing = None
+                self._last_commit_idx = self.frame_idx
                 if played:                # the next play is already here
                     fired += [f"PLAY {obs.pile_top} (closed the draw)"]
                     fired += R.apply_play(s, obs.pile_top)
@@ -137,17 +151,18 @@ class GameEngine:
 
         # === state: AWAITING_PLAY ===
         # rules-driven forced draw: chain pending + no answer in hand
-        if R.must_draw_chain(s):
+        if R.must_draw_chain(s) and gap_ok:
             n = s.pending_draw
             s.pending_draw = 0
             target = len(s.hands[s.current]) + n
             self._drawing = (s.current, target, n, self.frame_idx + DRAW_TIMEOUT)
             self.turn = Turn.DRAWING
+            self._last_commit_idx = self.frame_idx
             return [f"DRAW started by {s.current}: no plus_2 to answer - "
                     f"must draw {n} (turn held)"]
 
         # trigger A: the discard top changed (a play)
-        if self._top_change_confirmed(obs):
+        if self._top_change_confirmed(obs) and gap_ok:
             top = obs.pile_top
             moved = (self.belief.latest_count(s.current) < len(s.hands[s.current])
                      or self.belief.count(s.current) < len(s.hands[s.current])
@@ -160,6 +175,7 @@ class GameEngine:
                 fired += R.apply_play(s, top)
                 self._reset_top_gates()
                 self._reset_turn_gates()
+                self._last_commit_idx = self.frame_idx
             else:
                 self._play_hold += 1
             return fired
@@ -167,28 +183,31 @@ class GameEngine:
         # trigger A2: IDENTICAL-CARD PLAY - the current player holds a copy
         # of the exact top card and played it: the top name never changes,
         # so the evidence is that specific card leaving their hand area
-        if self._identical_play_confirmed():
+        if self._identical_play_confirmed() and gap_ok:
             top = s.top
             fired.append(f"PLAY {top} by {s.current} (identical card - top unchanged)")
             fired += R.apply_play(s, top)
             self._reset_top_gates()
             self._reset_turn_gates()
+            self._last_commit_idx = self.frame_idx
             return fired
 
         # trigger B: the current player's count rose DURING their turn
         draw = self._draw_confirmed()
-        if draw:
+        if draw and gap_ok:
             if s.pending_draw:   # chain resolved by choice-draw
                 n = s.pending_draw
                 s.pending_draw = 0
                 target = len(s.hands[s.current]) + n
                 self._drawing = (s.current, target, n, self.frame_idx + DRAW_TIMEOUT)
                 self.turn = Turn.DRAWING
+                self._last_commit_idx = self.frame_idx
                 return [f"DRAW started by {s.current}: drawing the accumulated {n} (turn held)"]
             gained = self._identify_gained(s.current, 1)
             fired.append(f"DRAW by {s.current} (+{gained[0]})")
             fired += R.apply_draw(s, s.current, gained, chain=False)
             self._reset_turn_gates()
+            self._last_commit_idx = self.frame_idx
         return fired
 
     # ------------------------------------------------------------- gates
@@ -203,7 +222,19 @@ class GameEngine:
         else:
             self._candidate, self._streak = top, 1
             self._play_hold = 0
-        needed = REVERT_PERSISTENCE if top == self._prev_top else TOP_PERSISTENCE
+        # PROVENANCE GATE: the discard may only change to a card that came
+        # from the current player's hand. A read the player owns exactly
+        # commits fast; a relative-only read (probable misclassification -
+        # e.g. a green_8 flickering as green_5) must out-persist the true
+        # reading; a read nobody could have played is held near-forever.
+        own = R.ownership(self.state.hands[self.state.current], top)
+        needed = TOP_PERSISTENCE
+        if own == "relative":
+            needed = RELATIVE_PERSISTENCE
+        elif own == "none":
+            needed = UNOWNED_PERSISTENCE
+        if top == self._prev_top:
+            needed = max(needed, REVERT_PERSISTENCE)
         return self._streak >= needed
 
     def _identical_play_confirmed(self) -> bool:

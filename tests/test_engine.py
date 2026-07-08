@@ -98,9 +98,59 @@ def test_no_false_play_on_occlusion():
     assert eng.state.current == "player_1"          # turn never passed
 
 
+def test_misread_pile_loses_to_owned_reading():
+    """The frame-102 bug: player_1 plays a card the pile briefly misreads
+    (as a card they only hold a RELATIVE of); the misread must NOT commit -
+    the true reading, exact in their hand, wins the persistence race and
+    the play is attributed to the right player with the right card."""
+    frames = []
+    i = 0
+    for _ in range(12):                            # registration
+        frames.append(frame(i, TOP_ROW, BOT_ROW, "green_2"))
+        i += 1
+    p1_after = [c for c in TOP_ROW if c != "green_5"]
+    for _ in range(3):                             # pile misreads green_3
+        frames.append(frame(i, p1_after, BOT_ROW, "green_3"))  # p1 owns only
+        i += 1                                     # relatives of green_3
+    for _ in range(8):                             # settles on the truth
+        frames.append(frame(i, p1_after, BOT_ROW, "green_5"))
+        i += 1
+    eng = GameEngine(frames, players=2)
+    for fr in frames:
+        eng.step(fr)
+    events = " | ".join(eng.events)
+    assert "PLAY green_3" not in events, events    # misread never committed
+    assert "PLAY green_5 by player_1" in events, events
+    assert "green_5" not in eng.state.hands["player_1"]
+    assert eng.state.current == "player_2"
+
+
+def test_unowned_read_never_commits():
+    """A pile read that NO ONE could have played (nothing similar in the
+    current player's hand) must not rewrite the game."""
+    frames = []
+    i = 0
+    for _ in range(12):
+        frames.append(frame(i, TOP_ROW, BOT_ROW, "green_2"))
+        i += 1
+    for _ in range(10):                            # phantom read, hands unchanged
+        frames.append(frame(i, TOP_ROW, BOT_ROW, "yellow_open_taki"))
+        i += 1
+    eng = GameEngine(frames, players=2)
+    for fr in frames:
+        eng.step(fr)
+    assert "PLAY yellow_open_taki" not in " | ".join(eng.events)
+    assert len(eng.state.hands["player_1"]) == 8
+    assert eng.state.current == "player_1"          # turn never moved
+
+
 if __name__ == "__main__":
     test_identical_card_play()
     print("  test_identical_card_play PASS")
     test_no_false_play_on_occlusion()
     print("  test_no_false_play_on_occlusion PASS")
+    test_misread_pile_loses_to_owned_reading()
+    print("  test_misread_pile_loses_to_owned_reading PASS")
+    test_unowned_read_never_commits()
+    print("  test_unowned_read_never_commits PASS")
     print("\nALL ENGINE TESTS PASS")
